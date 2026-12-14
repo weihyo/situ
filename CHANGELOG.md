@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.3] - 2026-12-14
+
+### Features
+
+- **Local Lua plugin directories**: Set `lua_dirs` in `situ.toml` to keep plugins alongside application configs. Omit the setting to keep using `lua/`. All configured roots share one trust digest and reject duplicate top-level names.
+
+### Fixes
+
+- **Shallow globs**: Avoid descending into unrelated subdirectories so unreadable nested directories no longer break shallow matches.
+- **Repository links**: Use the `weihyo` GitHub owner for Homebrew publishing and Cargo metadata.
+
 ## [0.3.2] - 2026-12-11
 
 ### Fixes
