@@ -45,7 +45,9 @@ git = "units/git"
 - `repo_id` identifies this repository in the user's ledger.
 - `[features]` declares `default` (enabled unless disabled) and `optional` feature names.
 - `[profiles.<name>]` bundles feature flags and variable overrides. Activate a profile persistently on a machine with `situ profile set <name>`, inspect it with `situ profile show`, and clear it with `situ profile clear`. Passing `--profile`, `--enable`, or `--disable` on a single command overrides features temporarily for that invocation without pruning resources owned by disabled features.
-- `[plugins.<name>]` pins Lua plugin packages; `[external_plugins.<name>]` registers trusted stdio executables (enabled explicitly with `--allow-external-plugins`).
+- Set `lua_dirs = ["config/editor/lua", "config/terminal/lua"]` before the first table in `situ.toml` to load local plugins from `<directory>/<package>/init.lua`. Omit the key to use the optional `lua/` directory, include `"lua"` explicitly to keep it alongside other roots, or use `[]` to disable local plugins.
+- Use repository-relative paths with forward slashes. Each listed directory must exist at runtime. Links, parent traversal, and duplicate top-level names across roots are not allowed. All roots share one content hash. Review changes and run `situ trust` again when the plugin contents change.
+- `[[plugins]]` pins Lua plugin packages; `[external_plugins.<name>]` registers trusted stdio executables (enabled explicitly with `--allow-external-plugins`).
 
 ## Unit manifest (`unit.toml`)
 
@@ -76,7 +78,7 @@ Native TOML scalars, arrays, and plain objects in `[stores.values]` are automati
 - `systemd-user`: Manages `.service`, `.timer`, `.socket`, and `.path` units under `$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`) with `X-Situ-Origin` in `[Unit]`. Set `params.enabled = true | false` to manage `systemctl --user enable` / `disable`.
 - `win-task`: Manages current-user Windows scheduled tasks.
 - `exec`: Runs declared argv commands directly without a shell. Supports `params.check`, `params.apply`, optional `params.cleanup`, `params.env`, `params.cwd`, `params.pending_exit_codes`, and `params.synchronous`.
-- Lua plugins (`lua/<pkg>/init.lua` or `[plugins.<name>]`) receive `situ.fs.with_lock(path, { create = true }, fn)` during write phases for claim-checked cooperative file locking.
+- Lua plugins (local or Git-backed) receive `situ.fs.with_lock(path, { create = true }, fn)` during write phases for claim-checked cooperative file locking.
 
 ## Variables and escaping
 

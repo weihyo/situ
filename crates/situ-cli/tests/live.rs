@@ -91,6 +91,53 @@ impl Repo {
     }
 }
 #[test]
+fn local_lua_dirs_replace_the_default_and_share_one_trust_boundary() {
+    let repo = Repo::new(EFFECTS);
+    let manifest = repo.root.join("situ.toml");
+    let root = fs::read_to_string(&manifest).unwrap();
+    let configure = |dirs: &str| fs::write(&manifest, format!("lua_dirs={dirs}\n{root}")).unwrap();
+    configure("['../outside']");
+    assert!(
+        repo.run(&["validate"], 3)
+            .to_string()
+            .contains("E_MANIFEST")
+    );
+    configure("['shared', 'unit/lua']");
+    repo.run(&["validate"], 0);
+    repo.lua("testeffect", "error('must not load the default directory')");
+    let plugin = "return situ.effector({claims={{kind='file',param='path'}}, inspect=function() return {status='pending'} end})";
+    let local = repo.root.join("unit/lua/testeffect");
+    fs::create_dir_all(&local).unwrap();
+    fs::write(local.join("init.lua"), plugin).unwrap();
+    let shared = repo.root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    repo.run(&["trust"], 0);
+    repo.run(&["plan"], 0);
+    fs::write(shared.join("helper.lua"), "return {}").unwrap();
+    assert!(
+        repo.run(&["plan"], 3)
+            .to_string()
+            .contains("E_UNTRUSTED_REPO")
+    );
+    fs::create_dir(shared.join("testeffect")).unwrap();
+    assert!(repo.run(&["trust"], 3).to_string().contains("E_TRUST_PATH"));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_lua_dirs_reject_linked_ancestors() {
+    let repo = Repo::new(EFFECTS);
+    repo.lua("testeffect", "return situ.effector({})");
+    std::os::unix::fs::symlink(&repo.root, repo.root.join("alias")).unwrap();
+    fs::write(
+        repo.root.join("situ.toml"),
+        "repo_id='live-test'\nlua_dirs=['alias/lua']\n[units]\napp='unit'\n",
+    )
+    .unwrap();
+    assert!(repo.run(&["trust"], 3).to_string().contains("E_TRUST_PATH"));
+}
+
+#[test]
 fn health_keeps_describe_only_separate_from_a_blocked_probe() {
     let repo = Repo::new(
         r#"[[effects]]

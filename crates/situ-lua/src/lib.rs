@@ -92,20 +92,28 @@ impl RuntimePath {
         lock: &Lockfile,
         approved: &BTreeSet<String>,
     ) -> Result<Self> {
-        let mut local = None;
-        let path = repo.join("lua");
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let s = Snapshot::read(&path)?;
-                ensure!(
-                    Some(s.digest().as_str()) == local_digest,
-                    "E_UNTRUSTED_REPO: local lua tree"
-                );
-                local = Some(Rc::new(s));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        Self::from_snapshot(
+            Snapshot::local(repo, None)?,
+            local_digest,
+            cache,
+            lock,
+            approved,
+        )
+    }
+
+    /// Only evaluate the exact local tree approved by the trust ledger.
+    pub fn from_snapshot(
+        tree: Option<Snapshot>,
+        local_digest: Option<&str>,
+        cache: &Cache,
+        lock: &Lockfile,
+        approved: &BTreeSet<String>,
+    ) -> Result<Self> {
+        ensure!(
+            tree.as_ref().map(Snapshot::digest).as_deref() == local_digest,
+            "E_UNTRUSTED_REPO: local lua tree"
+        );
+        let local = tree.map(Rc::new);
         for p in &lock.plugins {
             ensure!(approved.contains(&p.tree_hash), "E_UNTRUSTED_REPO: pack");
         }
