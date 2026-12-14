@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Embedded Lua 5.4 plugin runtime. Static commands must only access [`LUA_META`].
 //! Construct the runtime with approvals from the trust ledger, not the current lockfile.
 //! Resolve and arbitrate ownership across all resources before supplying filesystem grants.
@@ -17,24 +19,35 @@ mod files;
 mod library;
 mod ports;
 pub use files::{Claim, ClaimKind, plugin_path};
-pub use library::{CommandOutput, CommandRequest, NativeRunner, Runner};
+pub use library::{CommandOptions, CommandOutput, CommandRequest, NativeRunner, Runner};
 pub use ports::Port;
+/// Embedded type definitions for Lua tooling.
 pub const LUA_META: &str = include_str!("../library/situ.lua");
 
+/// Operation requested from a Lua export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
+    /// Obtain the static plugin contract.
     Describe,
+    /// Inspect an effect target.
     Inspect,
+    /// Read a set of keys.
     ReadBatch,
+    /// Enumerate available settings.
     Discover,
+    /// Resolve paths to monitor.
     WatchTargets,
+    /// Probe plugin prerequisites.
     Health,
+    /// Dispatch an effect.
     Apply,
+    /// Submit conditional store writes.
     ApplyBatch,
+    /// Remove a previously applied effect.
     Cleanup,
 }
 impl Method {
-    fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Describe => "describe",
             Self::Inspect => "inspect",
@@ -47,7 +60,7 @@ impl Method {
             Self::Cleanup => "cleanup",
         }
     }
-    fn writes(self) -> bool {
+    const fn writes(self) -> bool {
         matches!(self, Self::Apply | Self::ApplyBatch | Self::Cleanup)
     }
 }
@@ -55,12 +68,27 @@ impl Method {
 /// Only inject environment variables explicitly intended for this plugin.
 #[derive(Default)]
 pub struct Context<'a> {
+    /// Authorized filesystem operations.
     pub claims: Vec<Claim>,
+    /// Roots restricting an isolated run.
     pub isolated_roots: Option<Vec<PathBuf>>,
+    /// Explicitly granted environment variables.
     pub env: BTreeMap<String, String>,
+    /// Authorized process backend, if any.
     pub runner: Option<&'a dyn Runner>,
 }
+impl std::fmt::Debug for Context<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Context")
+            .field("claim_count", &self.claims.len())
+            .field("isolated", &self.isolated_roots.is_some())
+            .field("has_runner", &self.runner.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// An approved snapshot is stable throughout a plan. Re-load/recheck approvals at commit time.
+#[derive(Debug)]
 pub struct RuntimePath {
     local: Option<Rc<Snapshot>>,
     cache: Cache,
@@ -85,6 +113,9 @@ impl RuntimePath {
 impl RuntimePath {
     /// `local_digest` is the approval for `<repo>/lua`, not a digest of the manifest.
     /// Remote digests require a separate approval in addition to a matching lock.
+    ///
+    /// # Errors
+    /// Fails if local or cached code cannot be read or approved.
     pub fn load(
         repo: &Path,
         local_digest: Option<&str>,
@@ -102,6 +133,9 @@ impl RuntimePath {
     }
 
     /// Only evaluate the exact local tree approved by the trust ledger.
+    ///
+    /// # Errors
+    /// Fails if the snapshots do not match the supplied approvals.
     pub fn from_snapshot(
         tree: Option<Snapshot>,
         local_digest: Option<&str>,
@@ -125,6 +159,9 @@ impl RuntimePath {
     }
     /// Execute one method in a fresh VM; no globals, modules or phase capabilities survive a call.
     /// A checkpoint callback must persist durably before returning. Errors never imply no write occurred.
+    ///
+    /// # Errors
+    /// Fails on invalid exports, denied operations, Lua errors or resource limits.
     pub fn call(
         &self,
         name: &str,
@@ -135,7 +172,7 @@ impl RuntimePath {
     ) -> Result<Json> {
         check_module(name)?;
         let mut names = name.split('.');
-        let package = names.next().unwrap();
+        let package = names.next().context("missing Lua package")?;
         let entry = if method == Method::Health {
             "health"
         } else {
@@ -144,133 +181,10 @@ impl RuntimePath {
         let (snap, prefix) = self.resolve(package)?;
         let path = format!("{prefix}{package}/{entry}.lua");
         let src = snap.get(&path).context("Lua entry missing")?;
-        let lua = Lua::new_with(
-            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
-            LuaOptions::default(),
-        )?;
-        lua.set_memory_limit(32 * 1024 * 1024)?;
-        let budget = Cell::new(0);
-        let exhausted = Rc::new(Cell::new(false));
-        let hook_exhausted = exhausted.clone();
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(1000),
-            move |_, _| {
-                budget.set(budget.get() + 1);
-                if budget.get() > 5000 {
-                    hook_exhausted.set(true);
-                    Err(error("Lua instruction limit"))
-                } else {
-                    Ok(VmState::Continue)
-                }
-            },
-        )?;
-        let env = lua.create_table()?;
-        for key in [
-            "assert", "error", "ipairs", "next", "pairs", "select", "tonumber", "tostring", "type",
-            "rawequal", "rawget", "rawlen", "rawset", "table", "string", "math", "utf8",
-            "_VERSION",
-        ] {
-            env.set(key, lua.globals().get::<Value>(key)?)?;
-        }
-        // Expose pcall/xpcall while preventing scripts from catching instruction-limit termination.
-        let pcall_exhausted = exhausted.clone();
-        env.set(
-            "pcall",
-            lua.create_function(move |lua, (f, args): (Function, mlua::MultiValue)| {
-                if pcall_exhausted.get() {
-                    return Err(error("Lua instruction limit"));
-                }
-                match f.call::<mlua::MultiValue>(args) {
-                    Ok(vals) => {
-                        let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
-                        out.push_back(Value::Boolean(true));
-                        for v in vals {
-                            out.push_back(v);
-                        }
-                        Ok(out)
-                    }
-                    Err(err) => {
-                        if pcall_exhausted.get() {
-                            return Err(error("Lua instruction limit"));
-                        }
-                        let mut out = mlua::MultiValue::with_capacity(2);
-                        out.push_back(Value::Boolean(false));
-                        out.push_back(Value::String(lua.create_string(err.to_string())?));
-                        Ok(out)
-                    }
-                }
-            })?,
-        )?;
-        let xpcall_exhausted = exhausted.clone();
-        env.set(
-            "xpcall",
-            lua.create_function(
-                move |lua, (f, handler, args): (Function, Function, mlua::MultiValue)| {
-                    if xpcall_exhausted.get() {
-                        return Err(error("Lua instruction limit"));
-                    }
-                    match f.call::<mlua::MultiValue>(args) {
-                        Ok(vals) => {
-                            let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
-                            out.push_back(Value::Boolean(true));
-                            for v in vals {
-                                out.push_back(v);
-                            }
-                            Ok(out)
-                        }
-                        Err(err) => {
-                            if xpcall_exhausted.get() {
-                                return Err(error("Lua instruction limit"));
-                            }
-                            let msg = lua.create_string(err.to_string())?;
-                            let handled: Value = handler.call(msg)?;
-                            if xpcall_exhausted.get() {
-                                return Err(error("Lua instruction limit"));
-                            }
-                            let mut out = mlua::MultiValue::with_capacity(2);
-                            out.push_back(Value::Boolean(false));
-                            out.push_back(handled);
-                            Ok(out)
-                        }
-                    }
-                },
-            )?,
-        )?;
-        let cache = lua.create_table()?;
-        let loaded = env.clone();
-        let snap = snap.clone();
-        let base = prefix.to_string();
-        let ns = package.to_owned();
-        let loading = Rc::new(std::cell::RefCell::new(BTreeSet::new()));
-        env.set(
-            "require",
-            lua.create_function(move |lua, module: String| {
-                check_module(&module).map_err(error)?;
-                if module.split('.').next() != Some(&ns) {
-                    return Err(error("module outside plugin namespace"));
-                }
-                if let Some(v) = cache.raw_get::<Option<Value>>(module.as_str())? {
-                    return Ok(v);
-                }
-                if !loading.borrow_mut().insert(module.clone()) {
-                    return Err(error("recursive module"));
-                }
-                let stem = format!("{base}{}", module.replace('.', "/"));
-                let src = snap
-                    .get(&format!("{stem}.lua"))
-                    .or_else(|| snap.get(&format!("{stem}/init.lua")))
-                    .ok_or_else(|| error("module not found"))?;
-                let v = lua
-                    .load(src)
-                    .set_name(&module)
-                    .set_mode(ChunkMode::Text)
-                    .set_environment(loaded.clone())
-                    .eval::<Value>()?;
-                loading.borrow_mut().remove(&module);
-                cache.raw_set(module, v.clone())?;
-                Ok(v)
-            })?,
-        )?;
+        let (lua, env) = bounded_vm()?;
+
+        register_require(&lua, &env, snap.clone(), prefix, package)?;
+
         lua.scope(|scope| {
             let situ = library::base(&lua, ctx)?;
             let fs = files::reads(&lua)?;
@@ -341,4 +255,144 @@ fn check_module(name: &str) -> Result<()> {
 }
 fn error(e: impl std::fmt::Display) -> mlua::Error {
     mlua::Error::RuntimeError(e.to_string())
+}
+
+fn bounded_vm() -> Result<(Lua, mlua::Table)> {
+    let lua = Lua::new_with(
+        StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8,
+        LuaOptions::default(),
+    )?;
+    lua.set_memory_limit(32 * 1024 * 1024)?;
+    let budget = Cell::new(0);
+    let exhausted = Rc::new(Cell::new(false));
+    let hook_exhausted = exhausted.clone();
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(1000),
+        move |_, _| {
+            budget.set(budget.get() + 1);
+            if budget.get() > 5000 {
+                hook_exhausted.set(true);
+                Err(error("Lua instruction limit"))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )?;
+    let env = lua.create_table()?;
+    for key in [
+        "assert", "error", "ipairs", "next", "pairs", "select", "tonumber", "tostring", "type",
+        "rawequal", "rawget", "rawlen", "rawset", "table", "string", "math", "utf8", "_VERSION",
+    ] {
+        env.set(key, lua.globals().get::<Value>(key)?)?;
+    }
+    // Expose pcall/xpcall while preventing scripts from catching instruction-limit termination.
+    let pcall_exhausted = exhausted.clone();
+    env.set(
+        "pcall",
+        lua.create_function(move |lua, (f, args): (Function, mlua::MultiValue)| {
+            if pcall_exhausted.get() {
+                return Err(error("Lua instruction limit"));
+            }
+            match f.call::<mlua::MultiValue>(args) {
+                Ok(vals) => {
+                    let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
+                    out.push_back(Value::Boolean(true));
+                    for v in vals {
+                        out.push_back(v);
+                    }
+                    Ok(out)
+                }
+                Err(err) => {
+                    if pcall_exhausted.get() {
+                        return Err(error("Lua instruction limit"));
+                    }
+                    let mut out = mlua::MultiValue::with_capacity(2);
+                    out.push_back(Value::Boolean(false));
+                    out.push_back(Value::String(lua.create_string(err.to_string())?));
+                    Ok(out)
+                }
+            }
+        })?,
+    )?;
+    let xpcall_exhausted = exhausted;
+    env.set(
+        "xpcall",
+        lua.create_function(
+            move |lua, (f, handler, args): (Function, Function, mlua::MultiValue)| {
+                if xpcall_exhausted.get() {
+                    return Err(error("Lua instruction limit"));
+                }
+                match f.call::<mlua::MultiValue>(args) {
+                    Ok(vals) => {
+                        let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
+                        out.push_back(Value::Boolean(true));
+                        for v in vals {
+                            out.push_back(v);
+                        }
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        if xpcall_exhausted.get() {
+                            return Err(error("Lua instruction limit"));
+                        }
+                        let msg = lua.create_string(err.to_string())?;
+                        let handled: Value = handler.call(msg)?;
+                        if xpcall_exhausted.get() {
+                            return Err(error("Lua instruction limit"));
+                        }
+                        let mut out = mlua::MultiValue::with_capacity(2);
+                        out.push_back(Value::Boolean(false));
+                        out.push_back(handled);
+                        Ok(out)
+                    }
+                }
+            },
+        )?,
+    )?;
+    Ok((lua, env))
+}
+
+fn register_require(
+    lua: &Lua,
+    env: &mlua::Table,
+    snap: Rc<Snapshot>,
+    prefix: &str,
+    package: &str,
+) -> Result<()> {
+    let cache = lua.create_table()?;
+    let loaded = env.clone();
+
+    let base = prefix.to_string();
+    let ns = package.to_owned();
+    let loading = Rc::new(std::cell::RefCell::new(BTreeSet::new()));
+    env.set(
+        "require",
+        lua.create_function(move |lua, module: String| {
+            check_module(&module).map_err(error)?;
+            if module.split('.').next() != Some(&ns) {
+                return Err(error("module outside plugin namespace"));
+            }
+            if let Some(v) = cache.raw_get::<Option<Value>>(module.as_str())? {
+                return Ok(v);
+            }
+            if !loading.borrow_mut().insert(module.clone()) {
+                return Err(error("recursive module"));
+            }
+            let stem = format!("{base}{}", module.replace('.', "/"));
+            let src = snap
+                .get(&format!("{stem}.lua"))
+                .or_else(|| snap.get(&format!("{stem}/init.lua")))
+                .ok_or_else(|| error("module not found"))?;
+            let v = lua
+                .load(src)
+                .set_name(&module)
+                .set_mode(ChunkMode::Text)
+                .set_environment(loaded.clone())
+                .eval::<Value>()?;
+            loading.borrow_mut().remove(&module);
+            cache.raw_set(module, v.clone())?;
+            Ok(v)
+        })?,
+    )?;
+    Ok(())
 }

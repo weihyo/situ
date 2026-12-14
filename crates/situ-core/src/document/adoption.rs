@@ -1,22 +1,31 @@
-use super::*;
+use super::{Result, Selector, Value, bail, block, contains_block_marker, delimited, ensure};
 use std::{borrow::Cow, ops::Range};
 
-#[derive(serde::Deserialize, schemars::JsonSchema, Clone)]
+/// Delimiters recognized during adoption.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema, Clone)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Legacy {
+    /// Name of an earlier managed block.
     Marker(String),
+    /// Explicit pair of boundary lines.
     Pair {
+        /// Opening line.
         #[serde(alias = "start")]
         begin: String,
+        /// Closing line.
         end: String,
     },
 }
-#[derive(Clone, Default)]
+/// Rules for recognizing content that predates the current selector.
+#[derive(Debug, Clone, Default)]
 pub struct Adoption {
     legacy: Vec<Legacy>,
     lines: Vec<String>,
 }
 impl Adoption {
+    /// Validate legacy markers and pinned content.
+    /// # Errors
+    /// Fails when the rules cannot identify a safe adoption candidate.
     pub fn new(
         legacy: Vec<Legacy>,
         lines: Vec<String>,
@@ -46,6 +55,7 @@ impl Adoption {
         );
         Ok(Self { legacy, lines })
     }
+    /// Whether the local text matches the pinned lines exactly.
     pub fn pins(&self, local: &Option<Value>) -> bool {
         !self.lines.is_empty()
             && local
@@ -89,7 +99,7 @@ impl Adoption {
                 Legacy::Marker(m) => (format!("{prefix} >>> {m}"), format!("{prefix} <<< {m}")),
                 Legacy::Pair { begin, end } => (begin.clone(), end.clone()),
             };
-            if let Some((s, l, r, e)) = super::delimited(src, &begin, &end)? {
+            if let Some((s, l, r, e)) = delimited(src, &begin, &end)? {
                 add(s, e, &src[l..r])?;
                 marked_body = Some((l, r));
             }
@@ -121,6 +131,9 @@ impl Adoption {
         }
         Ok(found)
     }
+    /// Rewrite a recognized candidate using the current delimiters.
+    /// # Errors
+    /// Fails if the candidate is ambiguous or malformed.
     pub fn normalize<'a>(&self, doc: &'a str, sel: &Selector) -> Result<Cow<'a, str>> {
         Ok(match self.candidate(doc, sel)? {
             None => Cow::Borrowed(doc),
@@ -131,6 +144,9 @@ impl Adoption {
             }
         })
     }
+    /// Hash the original bytes of the candidate, if present.
+    /// # Errors
+    /// Fails if a unique candidate cannot be determined.
     pub fn proof(&self, doc: &str, sel: &Selector) -> Result<Option<String>> {
         Ok(self
             .candidate(doc, sel)?

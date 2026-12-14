@@ -10,7 +10,7 @@ use std::{
 pub(super) enum Target {
     Single(String),
     Candidates(Choices),
-    Platform(BTreeMap<String, Target>),
+    Platform(BTreeMap<String, Self>),
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -24,13 +24,11 @@ impl Target {
                 if s.is_empty() {
                     return Err(err("E_TARGET", p));
                 }
-                Ok(())
             }
             Self::Candidates(c) => {
                 if c.first_existing.is_empty() || c.first_existing.iter().any(String::is_empty) {
                     return Err(err("E_TARGET", p));
                 }
-                Ok(())
             }
             Self::Platform(map) => {
                 if map.is_empty()
@@ -43,9 +41,9 @@ impl Target {
                 for child in map.values() {
                     child.validate_static(p)?;
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
     pub(super) fn static_literal(&self) -> Option<&str> {
         match self {
@@ -80,13 +78,13 @@ impl Target {
                 for candidate in &c.first_existing {
                     let p = e.path(candidate, unit)?;
                     if first.is_none() {
-                        first = Some(p.clone())
+                        first = Some(p.clone());
                     }
                     if owned(&p) {
-                        bound.push(p.clone())
+                        bound.push(p.clone());
                     }
                     if selected.is_none() && metadata(&p)?.is_some() {
-                        selected = Some(p)
+                        selected = Some(p);
                     }
                 }
                 let p = selected.or(first).ok_or_else(|| err("E_TARGET", unit))?;
@@ -99,40 +97,51 @@ impl Target {
     }
 }
 
-pub(super) fn expand_resource(
-    r: &super::Resource,
-    e: &Env,
-    unit: &Path,
-    owned: impl Fn(&Path) -> bool + Copy,
-) -> R<Vec<(PathBuf, PathBuf)>> {
-    if [&r.source, &r.source_glob, &r.content, &r.template]
-        .iter()
-        .filter(|s| s.is_some())
-        .count()
+fn check_source(resource: &super::Resource, unit: &Path) -> R<()> {
+    if [
+        &resource.source,
+        &resource.source_glob,
+        &resource.content,
+        &resource.template,
+    ]
+    .iter()
+    .filter(|s| s.is_some())
+    .count()
         != 1
     {
         return Err(err("E_RESOURCE_SOURCE", unit));
     }
-    if r.content.is_some() {
-        if r.kind != super::Kind::File || r.target_dir.is_some() {
+    Ok(())
+}
+
+pub(super) fn expand_resource(
+    resource: &super::Resource,
+    e: &Env,
+    unit: &Path,
+    owned: impl Fn(&Path) -> bool + Copy,
+) -> R<Vec<(PathBuf, PathBuf)>> {
+    check_source(resource, unit)?;
+    if resource.content.is_some() {
+        if resource.kind != super::Kind::File || resource.target_dir.is_some() {
             return Err(err("E_RESOURCE_SOURCE", unit));
         }
         return Ok(vec![(
             unit.join("unit.toml"),
-            r.target
+            resource
+                .target
                 .as_ref()
                 .ok_or_else(|| err("E_TARGET", unit))?
                 .resolve(e, unit, owned)?,
         )]);
     }
-    if r.template.is_some() && r.kind != super::Kind::File {
+    if resource.template.is_some() && resource.kind != super::Kind::File {
         return Err(err("E_RESOURCE_SOURCE", unit));
     }
     match (
-        r.source.as_ref().or(r.template.as_ref()),
-        &r.source_glob,
-        &r.target,
-        &r.target_dir,
+        resource.source.as_ref().or(resource.template.as_ref()),
+        &resource.source_glob,
+        &resource.target,
+        &resource.target_dir,
     ) {
         (Some(src), None, Some(t), None) => {
             let raw = unit.join(e.expand(src, unit, 0)?);
@@ -259,7 +268,7 @@ impl Env {
                     "home" => self.home.clone(),
                     "repo" => self.repo.clone(),
                     "unit_dir" => unit.to_owned(),
-                    "xdg_config" => xdg("XDG_CONFIG_HOME", ".config"),
+
                     "cache_dir" => {
                         if cfg!(target_os = "macos") {
                             self.home.join("Library/Caches")
@@ -286,7 +295,7 @@ impl Env {
                     }
                     "app_config" if cfg!(windows) => xdg("APPDATA", "AppData/Roaming"),
                     "app_local" if cfg!(windows) => xdg("LOCALAPPDATA", "AppData/Local"),
-                    "app_config" => xdg("XDG_CONFIG_HOME", ".config"),
+                    "xdg_config" | "app_config" => xdg("XDG_CONFIG_HOME", ".config"),
                     "app_local" => xdg("XDG_DATA_HOME", ".local/share"),
                     _ => return Err(err("E_VARIABLE", unit)),
                 };
@@ -302,11 +311,9 @@ impl Env {
     }
     pub(super) fn path(&self, target: &str, unit: &Path) -> R<PathBuf> {
         let expanded = self.expand(target, unit, 0)?;
-        let raw = if let Some(rel) = expanded.strip_prefix("~/") {
-            self.home.join(rel)
-        } else {
-            PathBuf::from(expanded)
-        };
+        let raw = expanded
+            .strip_prefix("~/")
+            .map_or_else(|| PathBuf::from(&expanded), |rel| self.home.join(rel));
         let p = disk(situ_pal::entry(&raw), &raw)?;
         if self.isolated && !p.starts_with(&self.home) || p == self.home {
             return Err(err("E_ISOLATED_WRITE_ESCAPE", &p));

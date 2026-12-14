@@ -1,4 +1,6 @@
-use super::*;
+#[cfg(unix)]
+use super::{Command, run_input};
+use super::{Context, Result, V, bail, ensure, field, identifier, isolated, json};
 use std::{
     collections::HashSet,
     fs,
@@ -40,7 +42,7 @@ fn location<'a>(plugin: &str, p: &'a V) -> Result<&'a str> {
             "E_STORE_PATH"
         ),
         _ => bail!("E_PLUGIN_UNKNOWN"),
-    };
+    }
     Ok(s)
 }
 fn plist_value(v: &V) -> bool {
@@ -133,6 +135,10 @@ fn native_apply_batch(plugin: &str, loc: &str, items: &[V]) -> Result<Vec<V>> {
 
 // The isolated backend is a private copy, not a redirected call to a system daemon.
 // One native address per file means concurrent changes to unrelated keys are never lost.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn copy_target(plugin: &str, r: &V, k: &str) -> Result<PathBuf> {
     let loc = location(plugin, &r["params"])?;
     let home = Path::new(field(r, "home")?);
@@ -183,7 +189,7 @@ fn copy_path(
         }
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
-    };
+    }
     Ok(Some(p))
 }
 fn copy_read(p: &Path) -> Result<V> {
@@ -200,10 +206,79 @@ fn copy_read(p: &Path) -> Result<V> {
         Err(e) => Err(e.into()),
     }
 }
-pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
+
+fn isolated_batch(plugin: &str, method: &str, r: &V, loc: &str, items: &[V]) -> Result<V> {
+    let mut replies = Vec::new();
+    let mut stop = false;
+    for item in items {
+        let k = key_field(plugin, item)?;
+        let id = &item["op_id"];
+        if stop {
+            replies.push(json!({"key":k,"op_id":id,"outcome":"not_committed"}));
+            continue;
+        }
+        let copy = copy_path(
+            Path::new(field(r, "home")?),
+            plugin,
+            loc,
+            k,
+            method == "apply_batch",
+        )?;
+        let before = copy
+            .as_ref()
+            .map_or_else(|| Ok(json!({"value": null})), |p| copy_read(p));
+
+        let before = match before {
+            Ok(v) => v,
+            Err(_) if method == "apply_batch" => {
+                replies.push(
+                    json!({"key":k,"op_id":id,"outcome":"not_committed","code":"E_STORE_READ"}),
+                );
+                stop = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        ensure!(valid(plugin, &before["value"]), "E_STORE_TYPE");
+        if method == "read_batch" {
+            let outcome = if !id.is_null() && id == &before["op_id"] {
+                "committed"
+            } else {
+                "unknown"
+            };
+            replies.push(json!({"key":k,"value":before["value"],"activation":"active","op_id":id,"outcome":outcome}));
+            continue;
+        }
+        let v = &item["value"];
+        let outcome = if before["value"] == item["expected"] {
+            let result: Result<()> = if let Some(p) = copy {
+                let b = serde_json::to_vec(&json!({"value":v,"op_id":id}))?;
+                situ_pal::publish_private(&p, &b, p.try_exists()?).map_err(Into::into)
+            } else {
+                unreachable!()
+            };
+            if result.is_ok() {
+                "committed"
+            } else {
+                "unknown"
+            }
+        } else {
+            "not_committed"
+        };
+        stop = outcome != "committed";
+        replies.push(json!({"key":k,"op_id":id,"outcome":outcome,"activation":"active"}));
+    }
+    Ok(json!({"items":replies,"warnings":[]}))
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn call(plugin: &str, method: &str, r: &V) -> Result<V> {
     let loc = location(plugin, &r["params"])?;
     let iso = isolated(r)?;
-    if m == "watch_targets" {
+    if method == "watch_targets" {
         if iso {
             let k = key_field(plugin, r)?;
             return Ok(json!([{"kind":"file","path":copy_target(plugin,r,k)?}]));
@@ -220,7 +295,10 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
         }
         return Ok(json!([{"kind":plugin,"path":loc}]));
     }
-    ensure!(matches!(m, "read_batch" | "apply_batch"), "E_PLUGIN_METHOD");
+    ensure!(
+        matches!(method, "read_batch" | "apply_batch"),
+        "E_PLUGIN_METHOD"
+    );
     let items = r["items"].as_array().context("E_PLUGIN_PARAMS: items")?;
     let mut seen = HashSet::new();
     let mut ops = HashSet::new();
@@ -236,7 +314,7 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
                 }),
             "E_STORE_KEY"
         );
-        if m == "apply_batch" {
+        if method == "apply_batch" {
             ensure!(
                 ops.insert(field(i, "op_id")?)
                     && ["expected", "value"]
@@ -250,7 +328,7 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
         if items.is_empty() {
             return Ok(json!({"items":[],"warnings":[]}));
         }
-        if m == "read_batch" {
+        if method == "read_batch" {
             let keys: Vec<&str> = items
                 .iter()
                 .map(|i| key_field(plugin, i))
@@ -275,65 +353,5 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
         return Ok(json!({"items":replies,"warnings":[]}));
     }
 
-    let mut replies = Vec::new();
-    let mut stop = false;
-    for item in items {
-        let k = key_field(plugin, item)?;
-        let id = &item["op_id"];
-        if stop {
-            replies.push(json!({"key":k,"op_id":id,"outcome":"not_committed"}));
-            continue;
-        }
-        let copy = copy_path(
-            Path::new(field(r, "home")?),
-            plugin,
-            loc,
-            k,
-            m == "apply_batch",
-        )?;
-        let before = match &copy {
-            Some(p) => copy_read(p),
-            None => Ok(json!({"value": null})),
-        };
-        let before = match before {
-            Ok(v) => v,
-            Err(_) if m == "apply_batch" => {
-                replies.push(
-                    json!({"key":k,"op_id":id,"outcome":"not_committed","code":"E_STORE_READ"}),
-                );
-                stop = true;
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        ensure!(valid(plugin, &before["value"]), "E_STORE_TYPE");
-        if m == "read_batch" {
-            let outcome = if !id.is_null() && id == &before["op_id"] {
-                "committed"
-            } else {
-                "unknown"
-            };
-            replies.push(json!({"key":k,"value":before["value"],"activation":"active","op_id":id,"outcome":outcome}));
-            continue;
-        }
-        let v = &item["value"];
-        let outcome = if before["value"] != item["expected"] {
-            "not_committed"
-        } else {
-            let result: Result<()> = if let Some(p) = copy {
-                let b = serde_json::to_vec(&json!({"value":v,"op_id":id}))?;
-                situ_pal::publish_private(&p, &b, p.try_exists()?).map_err(Into::into)
-            } else {
-                unreachable!()
-            };
-            if result.is_ok() {
-                "committed"
-            } else {
-                "unknown"
-            }
-        };
-        stop = outcome != "committed";
-        replies.push(json!({"key":k,"op_id":id,"outcome":outcome,"activation":"active"}));
-    }
-    Ok(json!({"items":replies,"warnings":[]}))
+    isolated_batch(plugin, method, r, loc, items)
 }

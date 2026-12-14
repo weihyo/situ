@@ -1,13 +1,17 @@
+#![forbid(unsafe_code)]
+
+//! Command-line entry point for situ configuration reconciliation.
 mod engine;
 mod human;
 mod watch;
 use clap::{CommandFactory, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -34,8 +38,12 @@ fn discover_repo() -> PathBuf {
     version,
     about = "Cross-platform configuration and runtime state reconciler"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap parses independent command-line switches"
+)]
 struct Cli {
-    /// Path to the configuration repository (defaults to $SITU_REPO, nearest ancestor with situ.toml, or '.')
+    /// Path to the configuration repository (defaults to `$SITU_REPO`, nearest ancestor with situ.toml, or '.')
     #[arg(long, global = true, default_value_os_t = discover_repo())]
     repo: PathBuf,
     /// Emit compact machine-readable JSON output
@@ -82,9 +90,9 @@ enum Command {
     },
     /// Statically validate manifests without probing live targets or loading plugins
     Validate,
-    /// Export JSON schemas for manifests, the plugin protocol, or LuaCATS annotations
+    /// Export JSON schemas for manifests, the plugin protocol, or `LuaCATS` annotations
     Schema {
-        /// Output LuaCATS type definitions for situ Lua plugins instead of JSON schema
+        /// Output `LuaCATS` type definitions for situ Lua plugins instead of JSON schema
         #[arg(long)]
         lua_meta: bool,
         /// Schema target to export
@@ -180,7 +188,7 @@ enum Command {
         /// Pull only local drift on already-baselined resources
         #[arg(long)]
         only_drift: bool,
-        /// Abort unless the current pull plan matches this plan_digest
+        /// Abort unless the current pull plan matches this `plan_digest`
         #[arg(long)]
         expect_plan: Option<String>,
     },
@@ -192,7 +200,7 @@ enum Command {
         /// Include unified/field diffs when previewing with --plan
         #[arg(long, requires = "plan")]
         diff: bool,
-        /// Abort unless the live sync plan matches this plan_digest
+        /// Abort unless the live sync plan matches this `plan_digest`
         #[arg(long, conflicts_with = "plan")]
         expect_plan: Option<String>,
         /// Optional list of unit names to synchronize (defaults to all units)
@@ -225,7 +233,7 @@ enum Command {
     AbandonOrphan {
         /// Full atom identifier to abandon
         atom: String,
-        /// Expected receipt_digest guarding against concurrent state changes
+        /// Expected `receipt_digest` guarding against concurrent state changes
         #[arg(long)]
         expect_receipt: String,
     },
@@ -233,10 +241,10 @@ enum Command {
     Confirm {
         /// Full atom identifier with an unresolved intent
         atom: String,
-        /// Operator-verified outcome: committed, settled, or not_committed
+        /// Operator-verified outcome: committed, settled, or `not_committed`
         #[arg(long)]
         outcome: String,
-        /// Expected intent_digest from plan/status output
+        /// Expected `intent_digest` from plan/status output
         #[arg(long)]
         expect_intent: String,
     },
@@ -250,7 +258,7 @@ enum Command {
     Apply {
         /// Optional list of unit names to apply (defaults to all units)
         units: Vec<String>,
-        /// Abort unless the live plan matches this plan_digest
+        /// Abort unless the live plan matches this `plan_digest`
         #[arg(long)]
         expect_plan: Option<String>,
     },
@@ -452,23 +460,21 @@ fn generate_completions(shell: ShellKind) -> String {
             for s in cmd.get_subcommands() {
                 let about = s
                     .get_about()
-                    .map(|a| a.to_string().replace('\'', "'\\''"))
-                    .unwrap_or_default();
-                lines.push_str(&format!("    '{}:{about}'\n", s.get_name()));
+                    .map_or_default(|a| a.to_string().replace('\'', "'\\''"));
+
+                let _ = writeln!(lines, "    '{}:{about}'", s.get_name());
             }
             lines.push_str("  )\n  _arguments -C \\\n");
             for a in cmd.get_arguments() {
                 if let Some(long) = a.get_long() {
-                    let help = a
-                        .get_help()
-                        .map(|h| {
-                            h.to_string()
-                                .replace('\'', "'\\''")
-                                .replace('[', "\\[")
-                                .replace(']', "\\]")
-                        })
-                        .unwrap_or_default();
-                    lines.push_str(&format!("    '--{long}[{help}]' \\\n"));
+                    let help = a.get_help().map_or_default(|h| {
+                        h.to_string()
+                            .replace('\'', "'\\''")
+                            .replace('[', "\\[")
+                            .replace(']', "\\]")
+                    });
+
+                    let _ = writeln!(lines, "    '--{long}[{help}]' \\");
                 }
             }
             lines.push_str("    '1:command:->cmd' \\\n    '*::arg:->args'\n  case $state in\n    cmd) _describe 'command' commands ;;\n  esac\n}\n_situ \"$@\"\n");
@@ -479,20 +485,21 @@ fn generate_completions(shell: ShellKind) -> String {
             for s in cmd.get_subcommands() {
                 let about = s
                     .get_about()
-                    .map(|a| a.to_string().replace('\'', "\\'"))
-                    .unwrap_or_default();
-                lines.push_str(&format!(
-                    "complete -c situ -n '__fish_use_subcommand' -a '{}' -d '{about}'\n",
+                    .map_or_default(|a| a.to_string().replace('\'', "\\'"));
+
+                let _ = writeln!(
+                    lines,
+                    "complete -c situ -n '__fish_use_subcommand' -a '{}' -d '{about}'",
                     s.get_name()
-                ));
+                );
             }
             for a in cmd.get_arguments() {
                 if let Some(long) = a.get_long() {
                     let help = a
                         .get_help()
-                        .map(|h| h.to_string().replace('\'', "\\'"))
-                        .unwrap_or_default();
-                    lines.push_str(&format!("complete -c situ -l '{long}' -d '{help}'\n"));
+                        .map_or_default(|h| h.to_string().replace('\'', "\\'"));
+
+                    let _ = writeln!(lines, "complete -c situ -l '{long}' -d '{help}'");
                 }
             }
             lines
@@ -523,8 +530,8 @@ struct UnitManifest {
 struct Identity {
     name: String,
 }
-fn event(name: &str, data: Value) {
-    println!("{}", json!({"event":name,"data":data}))
+fn event(name: &str, data: &Value) -> io::Result<()> {
+    writeln!(io::stdout(), "{}", json!({"event":name,"data":data}))
 }
 
 const SKILL_GUIDE: &str = "situ agent guide\n\nvalidate, describe, schema, and skill are static queries. Authorize live probes and writes separately.\nPreview changes with plan --json, then apply them with apply --expect-plan <digest>. Preview two-way sync with sync --plan --json, then execute with sync --expect-plan <digest>.\nBefore pulling bidirectional fields, run pull-diff --only-drift. Use the same scope and digest for pull. watch is read-only unless --pull-drift is explicitly passed (which pulls baselined local-only drift without resolving conflicts).\nExit code 1 can mean that some changes were applied. Inspect the current state before retrying. Exit code 2 means status found pending work; 3 means preflight blocked the operation. Do not resolve drift, relax isolation, or clear the ledger without authorization.";
@@ -533,11 +540,31 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(v) => v,
         Err(e) => {
-            let code = if e.use_stderr() { 1 } else { 0 };
+            let code = u8::from(e.use_stderr());
             let _ = e.print();
             return ExitCode::from(code);
         }
     };
+    execute(&cli).unwrap_or_else(|e| {
+        let _ = writeln!(io::stderr(), "situ: {e}");
+        ExitCode::FAILURE
+    })
+}
+
+fn write_guide(cli: &Cli) -> io::Result<()> {
+    if cli.json_events {
+        event("preflight", &json!({}))?;
+        event("finished", &json!({"exit_code": 0}))?;
+        event("summary", &json!({"guide": SKILL_GUIDE}))?;
+    } else if cli.json {
+        writeln!(io::stdout(), "{}", json!({"guide": SKILL_GUIDE}))?;
+    } else {
+        writeln!(io::stdout(), "{SKILL_GUIDE}")?;
+    }
+    Ok(())
+}
+
+fn execute(cli: &Cli) -> io::Result<ExitCode> {
     if (cli.prefer_repo && !matches!(cli.command, Command::Apply { .. } | Command::Plan { .. }))
         || (cli.prefer_local
             && !matches!(
@@ -550,28 +577,23 @@ fn main() -> ExitCode {
                     }
             ))
     {
-        eprintln!("preference applies only to the corresponding plan/write commands");
-        return ExitCode::from(1);
+        writeln!(
+            io::stderr(),
+            "preference applies only to the corresponding plan/write commands"
+        )?;
+        return Ok(ExitCode::from(1));
     }
     if let Command::Completions { shell } = cli.command {
-        print!("{}", generate_completions(shell));
-        return ExitCode::SUCCESS;
+        write!(io::stdout(), "{}", generate_completions(shell))?;
+        return Ok(ExitCode::SUCCESS);
     }
     if matches!(cli.command, Command::Schema { lua_meta: true, .. }) {
-        print!("{}", situ_lua::LUA_META);
-        return ExitCode::SUCCESS;
+        write!(io::stdout(), "{}", situ_lua::LUA_META)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if matches!(cli.command, Command::Skill) {
-        if cli.json_events {
-            event("preflight", json!({}));
-            event("finished", json!({"exit_code": 0}));
-            event("summary", json!({"guide": SKILL_GUIDE}));
-        } else if cli.json {
-            println!("{}", json!({"guide": SKILL_GUIDE}));
-        } else {
-            println!("{SKILL_GUIDE}");
-        }
-        return ExitCode::SUCCESS;
+        write_guide(cli)?;
+        return Ok(ExitCode::SUCCESS);
     }
     if let Command::Watch {
         ref units,
@@ -580,10 +602,17 @@ fn main() -> ExitCode {
         pull_drift,
     } = cli.command
     {
-        return watch::run(&cli, units, cli.json_events, interval_ms, once, pull_drift);
+        return Ok(watch::run(
+            cli,
+            units,
+            cli.json_events,
+            interval_ms,
+            once,
+            pull_drift,
+        ));
     }
     if cli.json_events {
-        event("preflight", json!({}));
+        event("preflight", &json!({}))?;
     }
     let result = match cli.command {
         Command::Init { ref repo_id } => init_repo(&cli.repo, repo_id.as_deref()).map(|v| (v, 0)),
@@ -593,7 +622,7 @@ fn main() -> ExitCode {
             features: false,
             sandbox_paths,
         } => describe(&cli.repo, sandbox_paths).map(|v| (v, 0)),
-        ref command => engine::run(&cli, command),
+        ref command => engine::run(cli, command),
     };
     let (output, status) = match result {
         Ok(outcome) => outcome,
@@ -608,7 +637,7 @@ fn main() -> ExitCode {
     let output = if matches!(cli.command, Command::Schema { .. }) {
         output
     } else {
-        engine::report(&cli, output, status)
+        engine::report(cli, output, status)
     };
     let use_human = !cli.json
         && !cli.json_events
@@ -621,16 +650,16 @@ fn main() -> ExitCode {
             .into_iter()
             .flatten()
         {
-            event("warning", w.clone());
+            event("warning", w)?;
         }
-        event("finished", json!({"exit_code":status}));
-        event("summary", output);
+        event("finished", &json!({"exit_code":status}))?;
+        event("summary", &output)?;
     } else if cli.json {
-        println!("{output}");
+        writeln!(io::stdout(), "{output}")?;
     } else if use_human {
-        print!("{}", human::render(&output));
+        write!(io::stdout(), "{}", human::render(&output))?;
     } else {
-        println!("{output:#}");
+        writeln!(io::stdout(), "{output:#}")?;
     }
-    ExitCode::from(status)
+    Ok(ExitCode::from(status))
 }

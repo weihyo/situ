@@ -13,10 +13,14 @@ use std::{
 #[cfg(unix)]
 use std::io::Write;
 
+/// Scope of a filesystem grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimKind {
+    /// A single file.
     File,
+    /// A directory and its descendants.
     Tree,
+    /// A link entry rather than its destination.
     Link,
 }
 /// Resolved filesystem claim for the kernel's pre-dispatch ownership check.
@@ -26,12 +30,19 @@ pub struct Claim {
     kind: ClaimKind,
 }
 impl Claim {
+    /// Return the resolved grant boundary.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
-    pub fn kind(&self) -> ClaimKind {
+    /// Return the scope of this grant.
+    #[must_use]
+    pub const fn kind(&self) -> ClaimKind {
         self.kind
     }
+    /// Resolve a claim under the optional isolation roots.
+    /// # Errors
+    /// Fails if the path is invalid or outside the authorized roots.
     pub fn resolve(kind: ClaimKind, path: &Path, isolated: Option<&[PathBuf]>) -> Result<Self> {
         let mut p = situ_pal::entry(path)?;
         check_roots(&p, isolated)?;
@@ -101,8 +112,11 @@ fn string(p: &Path) -> mlua::Result<String> {
         .ok_or_else(|| error("non-UTF8 path"))
 }
 /// Interpret a plugin filesystem argument, including a portable '/' appended to a
-/// canonical Windows disk or UNC path. Keep the prefix and all components for
+/// canonical Windows disk or UNC path.
+///
+/// Keep the prefix and all components for
 /// the caller's normal validation; this is not canonicalization.
+#[must_use]
 pub fn plugin_path(s: &str) -> std::borrow::Cow<'_, Path> {
     let path = Path::new(s);
     #[cfg(windows)]
@@ -115,7 +129,215 @@ pub fn plugin_path(s: &str) -> std::borrow::Cow<'_, Path> {
     path.into()
 }
 
-pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
+fn register_search(lua: &Lua, t: &Table) -> mlua::Result<()> {
+    t.set(
+        "dir",
+        lua.create_function(|_, p: String| {
+            let mut v = Vec::new();
+            for e in fs::read_dir(plugin_path(&p)).map_err(error)? {
+                if v.len() >= 8192 {
+                    return Err(error("directory too large"));
+                }
+                v.push(string(Path::new(&e.map_err(error)?.file_name()))?);
+            }
+            v.sort();
+            Ok(v)
+        })?,
+    )?;
+    t.set(
+        "find",
+        lua.create_function(|_, (root, name): (String, String)| {
+            for (i, e) in read_walk(&plugin_path(&root)).into_iter().enumerate() {
+                if i >= 8192 {
+                    return Err(error("search too large"));
+                }
+                let e = e.map_err(error)?;
+                if e.file_name() == name.as_str() {
+                    return string(e.path()).map(Some);
+                }
+            }
+            Ok(None)
+        })?,
+    )?;
+    t.set(
+        "glob",
+        lua.create_function(|_, (root, pattern): (String, String)| {
+            let pat = glob::Pattern::new(&pattern).map_err(error)?;
+            let opt = glob::MatchOptions {
+                require_literal_separator: true,
+                ..Default::default()
+            };
+            let root = plugin_path(&root);
+            let mut walk = read_walk(root.as_ref()).min_depth(1);
+            let pat_path = Path::new(&pattern);
+            if !pattern.contains("**")
+                && pat_path
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                walk = walk.max_depth(pat_path.components().count().min(64));
+            }
+            let mut v = Vec::new();
+            for (i, e) in walk.into_iter().enumerate() {
+                if i >= 8192 {
+                    return Err(error("glob search too large"));
+                }
+                let e = e.map_err(error)?;
+                if pat.matches_path_with(e.relative_path(), opt) {
+                    v.push(string(e.path())?);
+                }
+            }
+            Ok(v)
+        })?,
+    )?;
+    Ok(())
+}
+
+fn register_atomic_write(lua: &Lua, t: &Table, g: Guard) -> mlua::Result<()> {
+    t.set(
+        "write_atomic",
+        lua.create_function(
+            move |_, (p, s): (String, mlua::String)| -> mlua::Result<()> {
+                (|| -> Result<()> {
+                    let e = g.at(&p, Some(ClaimKind::File))?;
+                    let old = present(e.dir.symlink_metadata(&e.name))?;
+                    if let Some(m) = &old {
+                        ensure!(m.is_file(), "refusing non-regular target");
+                        #[cfg(unix)]
+                        {
+                            use cap_std::fs::MetadataExt;
+                            ensure!(m.nlink() == 1, "multiple hard links");
+                        }
+                        #[cfg(windows)]
+                        {
+                            use cap_fs_ext::MetadataExt;
+                            ensure!(
+                                e.dir.open(&e.name)?.metadata()?.nlink() == 1,
+                                "multiple hard links"
+                            );
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        let mode = if old.is_some() {
+                            situ_pal::PublishMode::Exact(fs::metadata(&e.path)?.permissions())
+                        } else {
+                            situ_pal::PublishMode::Private
+                        };
+                        situ_pal::publish(&e.path, &s.as_bytes(), old.is_some(), mode)?;
+                        Ok(())
+                    }
+                    #[cfg(unix)]
+                    {
+                        let tmp = OsString::from(format!(".situ-{}", uuid::Uuid::new_v4()));
+                        let mut opts = cap_std::fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use cap_std::fs::OpenOptionsExt;
+                            opts.mode(0o600);
+                        }
+                        let mut f = e.dir.open_with(&tmp, &opts)?;
+                        let result = (|| -> Result<()> {
+                            f.write_all(&s.as_bytes())?;
+                            if let Some(m) = &old {
+                                f.set_permissions(m.permissions())?;
+                            }
+                            f.sync_all()?;
+                            drop(f);
+                            if let Some(before) = &old {
+                                use cap_std::fs::MetadataExt;
+                                let now = e.dir.symlink_metadata(&e.name)?;
+                                ensure!(
+                                    now.is_file()
+                                        && now.nlink() == 1
+                                        && now.dev() == before.dev()
+                                        && now.ino() == before.ino(),
+                                    "write target changed"
+                                );
+                                e.dir.rename(&tmp, &e.dir, &e.name)?;
+                            } else if let Err(err) = e.dir.hard_link(&tmp, &e.dir, &e.name) {
+                                if matches!(
+                                    err.kind(),
+                                    std::io::ErrorKind::Unsupported
+                                        | std::io::ErrorKind::PermissionDenied
+                                ) && present(e.dir.symlink_metadata(&e.name))?.is_none()
+                                {
+                                    e.dir.rename(&tmp, &e.dir, &e.name)?;
+                                } else {
+                                    return Err(err.into());
+                                }
+                            }
+                            Ok(())
+                        })();
+                        if result.is_err() || old.is_none() {
+                            let _ = e.dir.remove_file(&tmp);
+                        }
+                        result?;
+                        // Capability-directory handles can be O_PATH on Linux and cannot be
+                        // fsynced directly. Open "." relative to the held directory.
+                        e.dir.open(".")?.sync_all()?;
+                        Ok(())
+                    }
+                })()
+                .map_err(error)
+            },
+        )?,
+    )?;
+    Ok(())
+}
+
+fn register_lock(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()> {
+    let g = Guard {
+        claims: ctx.claims.clone(),
+        roots: ctx.isolated_roots.clone(),
+    };
+    t.set(
+        "with_lock",
+        lua.create_function(
+            move |_,
+                  (p, second, third): (String, mlua::Value, Option<mlua::Function>)|
+                  -> mlua::Result<mlua::MultiValue> {
+                let (create, func) = if let Some(func) = third {
+                    let opts = second
+                        .as_table()
+                        .ok_or_else(|| error("with_lock options must be a table"))?;
+                    let mut create = false;
+                    for pair in opts.pairs::<String, mlua::Value>() {
+                        let (k, v) = pair?;
+                        match k.as_str() {
+                            "create" => {
+                                create = v
+                                    .as_boolean()
+                                    .ok_or_else(|| error("with_lock.create must be boolean"))?;
+                            }
+                            _ => {
+                                return Err(error(format!("unknown with_lock option: {k}")));
+                            }
+                        }
+                    }
+                    (create, func)
+                } else {
+                    let func = second
+                        .as_function()
+                        .cloned()
+                        .ok_or_else(|| error("with_lock requires a callback function"))?;
+                    (false, func)
+                };
+                let e = g.at(&p, Some(ClaimKind::File)).map_err(error)?;
+                let _lock = situ_pal::acquire_lock(&e.path, create).map_err(error)?;
+                func.call::<mlua::MultiValue>(())
+            },
+        )?,
+    )?;
+    Ok(())
+}
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn reads(lua: &Lua) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     t.set(
         "joinpath",
@@ -195,66 +417,8 @@ pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
             lua.create_string(&buf)
         })?,
     )?;
-    t.set(
-        "dir",
-        lua.create_function(|_, p: String| {
-            let mut v = Vec::new();
-            for e in fs::read_dir(plugin_path(&p)).map_err(error)? {
-                if v.len() >= 8192 {
-                    return Err(error("directory too large"));
-                }
-                v.push(string(Path::new(&e.map_err(error)?.file_name()))?);
-            }
-            v.sort();
-            Ok(v)
-        })?,
-    )?;
-    t.set(
-        "find",
-        lua.create_function(|_, (root, name): (String, String)| {
-            for (i, e) in read_walk(&plugin_path(&root)).into_iter().enumerate() {
-                if i >= 8192 {
-                    return Err(error("search too large"));
-                }
-                let e = e.map_err(error)?;
-                if e.file_name() == name.as_str() {
-                    return string(e.path()).map(Some);
-                }
-            }
-            Ok(None)
-        })?,
-    )?;
-    t.set(
-        "glob",
-        lua.create_function(|_, (root, pattern): (String, String)| {
-            let pat = glob::Pattern::new(&pattern).map_err(error)?;
-            let opt = glob::MatchOptions {
-                require_literal_separator: true,
-                ..Default::default()
-            };
-            let root = plugin_path(&root);
-            let mut walk = read_walk(root.as_ref()).min_depth(1);
-            let pat_path = Path::new(&pattern);
-            if !pattern.contains("**")
-                && pat_path
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)))
-            {
-                walk = walk.max_depth(pat_path.components().count().min(64));
-            }
-            let mut v = Vec::new();
-            for (i, e) in walk.into_iter().enumerate() {
-                if i >= 8192 {
-                    return Err(error("glob search too large"));
-                }
-                let e = e.map_err(error)?;
-                if pat.matches_path_with(e.relative_path(), opt) {
-                    v.push(string(e.path())?);
-                }
-            }
-            Ok(v)
-        })?,
-    )?;
+    register_search(lua, &t)?;
+
     t.set(
         "which",
         lua.create_function(|_, s: String| {
@@ -317,104 +481,17 @@ impl Guard {
         })
     }
 }
-pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()> {
     let guard = Guard {
         claims: ctx.claims.clone(),
         roots: ctx.isolated_roots.clone(),
     };
-    let g = guard.clone();
-    t.set(
-        "write_atomic",
-        lua.create_function(
-            move |_, (p, s): (String, mlua::String)| -> mlua::Result<()> {
-                (|| -> Result<()> {
-                    let e = g.at(&p, Some(ClaimKind::File))?;
-                    let old = present(e.dir.symlink_metadata(&e.name))?;
-                    if let Some(m) = &old {
-                        ensure!(m.is_file(), "refusing non-regular target");
-                        #[cfg(unix)]
-                        {
-                            use cap_std::fs::MetadataExt;
-                            ensure!(m.nlink() == 1, "multiple hard links")
-                        }
-                        #[cfg(windows)]
-                        {
-                            use cap_fs_ext::MetadataExt;
-                            ensure!(
-                                e.dir.open(&e.name)?.metadata()?.nlink() == 1,
-                                "multiple hard links"
-                            );
-                        }
-                    }
-                    #[cfg(windows)]
-                    {
-                        let mode = if old.is_some() {
-                            situ_pal::PublishMode::Exact(fs::metadata(&e.path)?.permissions())
-                        } else {
-                            situ_pal::PublishMode::Private
-                        };
-                        situ_pal::publish(&e.path, &s.as_bytes(), old.is_some(), mode)?;
-                        Ok(())
-                    }
-                    #[cfg(unix)]
-                    {
-                        let tmp = OsString::from(format!(".situ-{}", uuid::Uuid::new_v4()));
-                        let mut opts = cap_std::fs::OpenOptions::new();
-                        opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        {
-                            use cap_std::fs::OpenOptionsExt;
-                            opts.mode(0o600);
-                        }
-                        let mut f = e.dir.open_with(&tmp, &opts)?;
-                        let result = (|| -> Result<()> {
-                            f.write_all(&s.as_bytes())?;
-                            if let Some(m) = &old {
-                                f.set_permissions(m.permissions())?;
-                            }
-                            f.sync_all()?;
-                            drop(f);
-                            if let Some(before) = &old {
-                                use cap_std::fs::MetadataExt;
-                                let now = e.dir.symlink_metadata(&e.name)?;
-                                ensure!(
-                                    now.is_file()
-                                        && now.nlink() == 1
-                                        && now.dev() == before.dev()
-                                        && now.ino() == before.ino(),
-                                    "write target changed"
-                                );
-                                e.dir.rename(&tmp, &e.dir, &e.name)?;
-                            } else {
-                                if let Err(err) = e.dir.hard_link(&tmp, &e.dir, &e.name) {
-                                    if matches!(
-                                        err.kind(),
-                                        std::io::ErrorKind::Unsupported
-                                            | std::io::ErrorKind::PermissionDenied
-                                    ) && present(e.dir.symlink_metadata(&e.name))?.is_none()
-                                    {
-                                        e.dir.rename(&tmp, &e.dir, &e.name)?;
-                                    } else {
-                                        return Err(err.into());
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if result.is_err() || old.is_none() {
-                            let _ = e.dir.remove_file(&tmp);
-                        }
-                        result?;
-                        // Capability-directory handles can be O_PATH on Linux and cannot be
-                        // fsynced directly. Open "." relative to the held directory.
-                        e.dir.open(".")?.sync_all()?;
-                        Ok(())
-                    }
-                })()
-                .map_err(error)
-            },
-        )?,
-    )?;
+    register_atomic_write(lua, t, guard.clone())?;
+
     let g = guard.clone();
     t.set(
         "mkdir",
@@ -462,12 +539,12 @@ pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()
         "rename",
         lua.create_function(move |_, (src, dst): (String, String)| {
             let e = g.at(&src, None).map_err(error)?;
-            let m = e.dir.symlink_metadata(&e.name).map_err(error)?;
-            let kind = if m.is_symlink() {
+            let metadata = e.dir.symlink_metadata(&e.name).map_err(error)?;
+            let kind = if metadata.is_symlink() {
                 ClaimKind::Link
-            } else if m.is_dir() {
+            } else if metadata.is_dir() {
                 ClaimKind::Tree
-            } else if m.is_file() {
+            } else if metadata.is_file() {
                 ClaimKind::File
             } else {
                 return Err(error("special file"));
@@ -505,50 +582,7 @@ pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()
             }
         })?,
     )?;
-    let g = Guard {
-        claims: ctx.claims.clone(),
-        roots: ctx.isolated_roots.clone(),
-    };
-    t.set(
-        "with_lock",
-        lua.create_function(
-            move |_,
-                  (p, second, third): (String, mlua::Value, Option<mlua::Function>)|
-                  -> mlua::Result<mlua::MultiValue> {
-                let (create, func) = match third {
-                    Some(func) => {
-                        let opts = second
-                            .as_table()
-                            .ok_or_else(|| error("with_lock options must be a table"))?;
-                        let mut create = false;
-                        for pair in opts.pairs::<String, mlua::Value>() {
-                            let (k, v) = pair?;
-                            match k.as_str() {
-                                "create" => {
-                                    create = v
-                                        .as_boolean()
-                                        .ok_or_else(|| error("with_lock.create must be boolean"))?;
-                                }
-                                _ => {
-                                    return Err(error(format!("unknown with_lock option: {k}")));
-                                }
-                            }
-                        }
-                        (create, func)
-                    }
-                    None => {
-                        let func = second
-                            .as_function()
-                            .cloned()
-                            .ok_or_else(|| error("with_lock requires a callback function"))?;
-                        (false, func)
-                    }
-                };
-                let e = g.at(&p, Some(ClaimKind::File)).map_err(error)?;
-                let _lock = situ_pal::acquire_lock(&e.path, create).map_err(error)?;
-                func.call::<mlua::MultiValue>(())
-            },
-        )?,
-    )?;
+    register_lock(lua, t, ctx)?;
+
     Ok(())
 }

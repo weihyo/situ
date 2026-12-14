@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Lua runtime for situ configuration plugins"
+readme.workspace = true
 
 [dependencies]
 anyhow.workspace = true

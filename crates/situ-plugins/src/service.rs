@@ -1,4 +1,8 @@
-use super::*;
+#[cfg(target_os = "macos")]
+use super::Duration;
+#[cfg(unix)]
+use super::{Command, Output};
+use super::{Context, Result, V, bail, ensure, field, identifier, json, receipt, run, status};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -45,6 +49,10 @@ impl<'a> Service<'a> {
         })
     }
 }
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
     ensure!(
         matches!(m, "apply" | "inspect" | "cleanup"),

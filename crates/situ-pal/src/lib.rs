@@ -1,11 +1,12 @@
 //! Path-entry resolution, process queries, and same-directory publication.
 //! Never follow a target's final link.
+#[cfg(unix)]
+use std::io::Write;
 use std::{
-    fs, io,
+    fs::{self, Permissions},
+    io,
     path::{Component, Path, PathBuf},
 };
-#[cfg(unix)]
-use std::{fs::Permissions, io::Write};
 #[cfg(unix)]
 use tempfile::NamedTempFile;
 #[cfg(windows)]
@@ -29,10 +30,11 @@ pub enum PublishMode {
     Private,
     /// Explicit permissions (Unix mode bits; Windows readonly flag and preserved
     /// target ACL when replacing an existing file).
-    Exact(fs::Permissions),
+    Exact(Permissions),
 }
 
 /// Returns true if `meta` describes a symbolic link or Windows reparse point.
+#[must_use]
 pub fn is_link_metadata(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -46,6 +48,9 @@ pub fn is_link_metadata(meta: &fs::Metadata) -> bool {
 }
 
 /// Remove a file, symlink, or Windows directory junction without descending into it.
+///
+/// # Errors
+/// Returns the filesystem error if the entry cannot be removed.
 pub fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -65,6 +70,7 @@ pub fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
 }
 
 /// Locate an executable by searching `PATH`, then checking fallback absolute locations.
+#[must_use]
 pub fn find_program(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
@@ -84,114 +90,121 @@ pub fn find_program(name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
 }
 
 /// List process executable paths and names belonging to the current user.
+///
+/// # Errors
+/// Fails if the platform cannot enumerate processes.
 pub fn running_user_processes() -> io::Result<Vec<String>> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let uid = rustix::process::getuid().as_raw();
-        let mut names = Vec::new();
-        for entry in fs::read_dir("/proc")? {
-            let Ok(entry) = entry else { continue };
-            let file_name = entry.file_name();
-            if !file_name
-                .to_str()
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            {
-                continue;
+    user_processes()
+}
+
+#[cfg(target_os = "linux")]
+fn user_processes() -> io::Result<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = rustix::process::getuid().as_raw();
+    let mut names = Vec::new();
+    for entry in fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let file_name = entry.file_name();
+        if !file_name
+            .to_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(meta) = fs::metadata(&pid_dir) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            continue;
+        }
+        if let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) {
+            let comm = comm.trim();
+            if !comm.is_empty() {
+                names.push(comm.to_owned());
             }
-            let pid_dir = entry.path();
-            let Ok(meta) = fs::metadata(&pid_dir) else {
-                continue;
-            };
-            if meta.uid() != uid {
-                continue;
-            }
-            if let Ok(comm) = fs::read_to_string(pid_dir.join("comm")) {
-                let comm = comm.trim();
-                if !comm.is_empty() {
-                    names.push(comm.to_owned());
-                }
-            }
-            if let Ok(exe) = fs::read_link(pid_dir.join("exe")) {
-                if let Some(s) = exe.to_str() {
-                    names.push(s.to_owned());
-                }
-                if let Some(base) = exe.file_name().and_then(|s| s.to_str()) {
-                    names.push(base.to_owned());
-                }
-            }
-            if let Ok(cmdline) = fs::read(pid_dir.join("cmdline"))
-                && let Some(argv0) = cmdline.split(|b| *b == 0).next()
-                && let Ok(s) = std::str::from_utf8(argv0)
-                && !s.is_empty()
-            {
+        }
+        if let Ok(exe) = fs::read_link(pid_dir.join("exe")) {
+            if let Some(s) = exe.to_str() {
                 names.push(s.to_owned());
-                if let Some(base) = Path::new(s).file_name().and_then(|n| n.to_str()) {
-                    names.push(base.to_owned());
-                }
             }
-        }
-        Ok(names)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        let ps = find_program("ps", &["/bin/ps", "/usr/bin/ps"])
-            .ok_or_else(|| io::Error::other("E_PROCESS_PROBE"))?;
-        let uid = rustix::process::getuid().as_raw().to_string();
-        let output = std::process::Command::new(ps)
-            .args(["-u", &uid, "-o", "comm="])
-            .output()?;
-        if !output.status.success() {
-            return Err(io::Error::other("E_PROCESS_PROBE"));
-        }
-        let text =
-            String::from_utf8(output.stdout).map_err(|_| io::Error::other("E_PROCESS_PROBE"))?;
-        let mut names = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            names.push(trimmed.to_owned());
-            if let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+            if let Some(base) = exe.file_name().and_then(|s| s.to_str()) {
                 names.push(base.to_owned());
             }
         }
-        Ok(names)
-    }
-    #[cfg(windows)]
-    {
-        let exe = PathBuf::from(
-            std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("E_PROCESS_PROBE"))?,
-        )
-        .join("System32/tasklist.exe");
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(["/NH", "/FO", "CSV"]);
-        if let Ok(user) = std::env::var("USERNAME")
-            && !user.is_empty()
-            && !user.contains(['"', '\r', '\n'])
+        if let Ok(cmdline) = fs::read(pid_dir.join("cmdline"))
+            && let Some(argv0) = cmdline.split(|b| *b == 0).next()
+            && let Ok(s) = std::str::from_utf8(argv0)
+            && !s.is_empty()
         {
-            cmd.args(["/FI", &format!("USERNAME eq {user}")]);
-        }
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err(io::Error::other("E_PROCESS_PROBE"));
-        }
-        let mut names = Vec::new();
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix('"')
-                && let Some(name) = rest.split('"').next()
-                && !name.is_empty()
-            {
-                names.push(name.to_owned());
+            names.push(s.to_owned());
+            if let Some(base) = Path::new(s).file_name().and_then(|n| n.to_str()) {
+                names.push(base.to_owned());
             }
         }
-        Ok(names)
     }
+    Ok(names)
+}
+#[cfg(all(unix, not(target_os = "linux")))]
+fn user_processes() -> io::Result<Vec<String>> {
+    let ps = find_program("ps", &["/bin/ps", "/usr/bin/ps"])
+        .ok_or_else(|| io::Error::other("E_PROCESS_PROBE"))?;
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let output = std::process::Command::new(ps)
+        .args(["-u", &uid, "-o", "comm="])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("E_PROCESS_PROBE"));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| io::Error::other("E_PROCESS_PROBE"))?;
+    let mut names = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        names.push(trimmed.to_owned());
+        if let Some(base) = Path::new(trimmed).file_name().and_then(|s| s.to_str()) {
+            names.push(base.to_owned());
+        }
+    }
+    Ok(names)
+}
+#[cfg(windows)]
+fn user_processes() -> io::Result<Vec<String>> {
+    let exe = PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("E_PROCESS_PROBE"))?,
+    )
+    .join("System32/tasklist.exe");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["/NH", "/FO", "CSV"]);
+    if let Ok(user) = std::env::var("USERNAME")
+        && !user.is_empty()
+        && !user.contains(['"', '\r', '\n'])
+    {
+        cmd.args(["/FI", &format!("USERNAME eq {user}")]);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(io::Error::other("E_PROCESS_PROBE"));
+    }
+    let mut names = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('"')
+            && let Some(name) = rest.split('"').next()
+            && !name.is_empty()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// Resolve existing ancestors physically. Never interpret `..` lexically across a symlink.
+///
+/// # Errors
+/// Fails if an ancestor cannot be resolved safely.
 pub fn entry(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(io::Error::other("non-absolute or ambiguous path"));
@@ -204,7 +217,7 @@ pub fn entry(path: &Path) -> io::Result<PathBuf> {
         match fs::symlink_metadata(ancestor) {
             Ok(_) => break,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                ancestor = ancestor.parent().ok_or(e)?
+                ancestor = ancestor.parent().ok_or(e)?;
             }
             Err(e) => return Err(e),
         }
@@ -249,10 +262,10 @@ pub fn entry(path: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => entry,
             Err(e) => return Err(e),
         };
-        Ok(match existing.to_str() {
-            Some(s) => PathBuf::from(s.nfd().collect::<String>()),
-            None => existing,
-        })
+        Ok(existing.to_str().map_or_else(
+            || existing.clone(),
+            |s| PathBuf::from(s.nfd().collect::<String>()),
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     Ok(entry)
@@ -284,6 +297,9 @@ fn private_entry_spelling(path: &Path, metadata: &fs::Metadata) -> io::Result<Pa
     Err(io::Error::other("cannot establish private entry spelling"))
 }
 
+/// Stage and publish bytes with the requested replacement and permission policy.
+/// # Errors
+/// Fails if the destination is unsafe or the bytes cannot be published.
 pub fn publish(path: &Path, bytes: &[u8], replace: bool, mode: PublishMode) -> io::Result<()> {
     publish_inner(
         path,
@@ -299,6 +315,9 @@ pub fn publish(path: &Path, bytes: &[u8], replace: bool, mode: PublishMode) -> i
 
 /// Compare the exact preimage after staging and immediately before replacement.
 /// This detects drift; it does not replace a lock shared with an external writer.
+///
+/// # Errors
+/// Fails on preimage drift or a staging or publication error.
 pub fn publish_checked(
     path: &Path,
     bytes: &[u8],
@@ -310,6 +329,9 @@ pub fn publish_checked(
 
 /// Replace an owned final link entry with bytes. Compare the raw link payload,
 /// not its resolved destination. Neither target metadata nor ACL is inherited.
+///
+/// # Errors
+/// Fails if the link changed or cannot be replaced safely.
 pub fn publish_materialized(
     path: &Path,
     expected_link: &Path,
@@ -351,7 +373,12 @@ impl Intent<'_> {
 }
 
 #[cfg(unix)]
-fn publish_inner(path: &Path, bytes: &[u8], mode: PublishMode, intent: Intent) -> io::Result<()> {
+fn publish_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: PublishMode,
+    intent: Intent<'_>,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let parent = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
     let original = intent.identity(path)?;
@@ -369,11 +396,11 @@ fn publish_inner(path: &Path, bytes: &[u8], mode: PublishMode, intent: Intent) -
                 Ok(f)
             })?;
             let _ = temp.as_file_mut();
-            if !matches!(intent, Intent::Create) {
+            if matches!(intent, Intent::Create) {
+                temp.persist_noclobber(path).map_err(|e| e.error)?;
+            } else {
                 intent.recheck(path, original)?;
                 temp.persist(path).map_err(|e| e.error)?;
-            } else {
-                temp.persist_noclobber(path).map_err(|e| e.error)?;
             }
         }
         PublishMode::Private | PublishMode::Exact(_) => {
@@ -386,11 +413,11 @@ fn publish_inner(path: &Path, bytes: &[u8], mode: PublishMode, intent: Intent) -
             };
             temp.as_file().set_permissions(perms)?;
             temp.as_file().sync_all()?;
-            if !matches!(intent, Intent::Create) {
+            if matches!(intent, Intent::Create) {
+                temp.persist_noclobber(path).map_err(|e| e.error)?;
+            } else {
                 intent.recheck(path, original)?;
                 temp.persist(path).map_err(|e| e.error)?;
-            } else {
-                temp.persist_noclobber(path).map_err(|e| e.error)?;
             }
         }
     }
@@ -405,11 +432,17 @@ fn replaceable(path: &Path) -> io::Result<(u64, u128)> {
     Ok(id)
 }
 
+/// Publish bytes with owner-private permissions.
+/// # Errors
+/// Fails if private creation or publication fails.
 pub fn publish_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     publish(path, bytes, replace, PublishMode::Private)
 }
 
 /// Physical identity for read-only alias comparison. Does not authorize publication.
+///
+/// # Errors
+/// Fails if the platform cannot establish the identity.
 pub fn claim_identity(path: &Path) -> io::Result<(u64, u128)> {
     match file_identity(path) {
         Ok((id, _)) => Ok(id),
@@ -421,6 +454,9 @@ pub fn claim_identity(path: &Path) -> io::Result<(u64, u128)> {
 
 /// Identity and link count of a regular file. Fail closed on reparse points and
 /// non-files; callers that manage a link must compare the link entry instead.
+///
+/// # Errors
+/// Fails on unsupported entries or inaccessible metadata.
 pub fn file_identity(path: &Path) -> io::Result<((u64, u128), u64)> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -429,17 +465,16 @@ pub fn file_identity(path: &Path) -> io::Result<((u64, u128), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(((meta.dev() as u64, meta.ino() as u128), meta.nlink() as u64))
+        Ok(((meta.dev(), u128::from(meta.ino())), meta.nlink()))
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         if meta.file_attributes() & 0x400 != 0 {
             return Err(io::Error::other("E_TARGET_TYPE"));
         }
         let a = file_id::get_high_res_file_id(path)?;
         // Link counts are metadata. Do not request read access to private file contents.
-        use std::os::windows::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .access_mode(0)
             .custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT)
@@ -458,6 +493,9 @@ pub fn file_identity(path: &Path) -> io::Result<((u64, u128), u64)> {
     }
 }
 
+/// Check whether a file meets the private access policy.
+/// # Errors
+/// Fails if the file's permissions cannot be inspected.
 #[cfg(unix)]
 pub fn is_private(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -468,6 +506,9 @@ pub fn is_private(path: &Path) -> io::Result<bool> {
 pub use windows::is_private;
 
 /// Returns true if `path` exists as a regular, non-linked file owned by the current user.
+///
+/// # Errors
+/// Fails if ownership or entry metadata cannot be inspected.
 pub fn is_owned_lock_file(path: &Path) -> io::Result<bool> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || is_link_metadata(&m) {
@@ -485,6 +526,9 @@ pub fn is_owned_lock_file(path: &Path) -> io::Result<bool> {
 
 /// Open and acquire an exclusive non-blocking cooperative lock on `path`.
 /// Never follows a final symlink; verifies regular single-link identity and ownership.
+///
+/// # Errors
+/// Fails on contention, unsafe ownership or a file identity change.
 pub fn acquire_lock(path: &Path, create: bool) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
@@ -517,7 +561,7 @@ pub fn acquire_lock(path: &Path, create: bool) -> io::Result<fs::File> {
         }
         file.try_lock()
             .map_err(|_| io::Error::other("E_SHARED_LOCK_BUSY"))?;
-        let expected = ((meta.dev() as u64, meta.ino() as u128), 1);
+        let expected = ((meta.dev(), u128::from(meta.ino())), 1);
         if entry(path)? != path || file_identity(path)? != expected {
             return Err(io::Error::other("E_SHARED_LOCK_CHANGED"));
         }
@@ -557,16 +601,25 @@ pub fn acquire_lock(path: &Path, create: bool) -> io::Result<fs::File> {
     }
 }
 
+/// Flush parent directory changes on platforms supporting directory sync.
+/// # Errors
+/// Returns the directory open or sync error.
+#[cfg(unix)]
 pub fn sync_parent(parent: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        fs::File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = parent;
+    fs::File::open(parent)?.sync_all()
+}
+
+/// Directory synchronization is not available on Windows.
+/// # Errors
+/// This platform does not perform a flush and always returns success.
+#[cfg(windows)]
+pub const fn sync_parent(_parent: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Publish a link at the target path.
+/// # Errors
+/// Fails on an unsafe destination or a link creation or replacement error.
 #[cfg(unix)]
 pub fn publish_link(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
     let parent = target

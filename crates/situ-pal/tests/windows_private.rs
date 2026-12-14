@@ -1,3 +1,4 @@
+//! Windows private file identity and permissions.
 #![cfg(windows)]
 
 use std::{fs::File, io, os::windows::fs::OpenOptionsExt};
@@ -24,7 +25,9 @@ fn publication_sets_protected_full_control_for_only_the_approved_sids() -> io::R
 
     let sd = wrappers::GetSecurityInfo(&File::open(path)?, SE_FILE_OBJECT, Info::Dacl)?;
     let actual = dacl(&sd)?;
-    let (flags, entries) = actual.split_once('(').expect("nonempty DACL");
+    let (flags, entries) = actual
+        .split_once('(')
+        .ok_or_else(|| io::Error::other("empty DACL"))?;
     assert!(flags.starts_with("D:P"));
     // Normalize SID aliases with Windows itself; rule order and duplicate principals
     // (when running as SYSTEM) do not change this allow-only DACL.
@@ -38,7 +41,12 @@ fn publication_sets_protected_full_control_for_only_the_approved_sids() -> io::R
     };
     assert_eq!(
         as_set(entries),
-        as_set(dacl(&expected)?.split_once('(').unwrap().1)
+        as_set(
+            dacl(&expected)?
+                .split_once('(')
+                .ok_or_else(|| io::Error::other("empty DACL"))?
+                .1
+        )
     );
     Ok(())
 }
@@ -64,7 +72,10 @@ fn denied_claim_keeps_its_full_identity_across_hard_links() -> io::Result<()> {
             Info::Dacl | Info::ProtectedDacl,
             None,
             None,
-            Some(wrappers::GetSecurityDescriptorDacl(sd)?.unwrap()),
+            Some(
+                wrappers::GetSecurityDescriptorDacl(sd)?
+                    .ok_or_else(|| io::Error::other("missing DACL"))?,
+            ),
             None,
         )
     };
@@ -75,7 +86,13 @@ fn denied_claim_keeps_its_full_identity_across_hard_links() -> io::Result<()> {
         situ_pal::claim_identity(&alias),
     ];
     set_acl(&old)?;
-    assert_eq!(direct.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        direct
+            .err()
+            .ok_or_else(|| io::Error::other("expected failure"))?
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
     for claim in claims {
         assert_eq!(claim?, expected);
     }
@@ -88,11 +105,10 @@ fn protected_acl_is_not_enough() -> io::Result<()> {
     let path = dir.path().join("fixture");
     // access_mode replaces the normal file access mask. Create the file first,
     // then request only the rights needed to inspect and change its DACL.
-    drop(File::create_new(&path).expect("create ACL fixture"));
+    drop(File::create_new(&path)?);
     let mut file = File::options()
         .access_mode(READ_CONTROL | WRITE_DAC)
-        .open(&path)
-        .expect("open fixture for DACL changes");
+        .open(&path)?;
     let user = current_process_sid()?;
     // Change only this temporary file. The user retains full control throughout.
     for (rules, expected) in [
@@ -109,12 +125,15 @@ fn protected_acl_is_not_enough() -> io::Result<()> {
             Info::Dacl | Info::ProtectedDacl,
             None,
             None,
-            Some(wrappers::GetSecurityDescriptorDacl(&sd)?.unwrap()),
+            Some(
+                wrappers::GetSecurityDescriptorDacl(&sd)?
+                    .ok_or_else(|| io::Error::other("missing DACL"))?,
+            ),
             None,
         )
-        .unwrap_or_else(|e| panic!("set fixture DACL {rules}: {e}"));
+        .map_err(|e| io::Error::other(format!("set fixture DACL {rules}: {e}")))?;
         let actual = situ_pal::is_private(&path)
-            .unwrap_or_else(|e| panic!("is_private with DACL {rules}: {e}"));
+            .map_err(|e| io::Error::other(format!("is_private with DACL {rules}: {e}")))?;
         assert_eq!(actual, expected, "{rules}");
     }
     Ok(())

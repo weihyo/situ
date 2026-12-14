@@ -3,7 +3,11 @@ mod lists;
 mod ownership;
 use lists::{List, Origin};
 mod pull;
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Condition, Deserialize, Difference, Env, File, Kind, Ledger, OnRemove,
+    Path, PathBuf, R, Resource, Root, Row, Serialize, Unit, Value, compare, control, current,
+    digest, directory, disk, err, fs, json, live, metadata, paths, save,
+};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -95,6 +99,10 @@ pub(super) struct Claims {
     atoms: BTreeMap<String, Owner>,
 }
 #[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Track ownership, withdrawal, reversibility and publication policies independently"
+)]
 struct Op {
     id: String,
     resource: Option<usize>,
@@ -139,7 +147,7 @@ pub(super) struct Group {
 #[derive(Default, Serialize)]
 pub(super) struct Groups(BTreeMap<PathBuf, Group>);
 fn validate_key(v: &[String], p: &Path) -> R<()> {
-    if v.is_empty() || v.iter().any(|x| x.is_empty()) {
+    if v.is_empty() || v.iter().any(String::is_empty) {
         Err(err("E_FIELD_PATH", p))
     } else {
         Ok(())
@@ -163,12 +171,12 @@ fn expand_fields(value: &mut Value, env: &Env, dir: &Path) -> R<()> {
         Value::String(s) => *s = env.expand(s, dir, 0)?,
         Value::Array(values) => {
             for v in values {
-                expand_fields(v, env, dir)?
+                expand_fields(v, env, dir)?;
             }
         }
         Value::Object(values) => {
             for v in values.values_mut() {
-                expand_fields(v, env, dir)?
+                expand_fields(v, env, dir)?;
             }
         }
         _ => (),
@@ -192,13 +200,13 @@ fn flatten(
         }
         return;
     }
-    out.push((Selector::Field(path), Some(v)))
+    out.push((Selector::Field(path), Some(v)));
 }
 impl Fragment {
-    pub(super) fn target_spec(&self) -> &paths::Target {
+    pub(super) const fn target_spec(&self) -> &paths::Target {
         &self.target
     }
-    pub(super) fn condition(&self) -> &Condition {
+    pub(super) const fn condition(&self) -> &Condition {
         &self.when
     }
     pub(super) fn static_error(&self) -> Option<&'static str> {
@@ -253,6 +261,10 @@ impl Fragment {
             _ => None,
         }
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Resolve a declaration and its selectors together before attaching ownership to the document"
+    )]
     pub(super) fn collect(
         self,
         env: &Env,
@@ -367,7 +379,7 @@ impl Fragment {
                 for (k, v) in self.set.unwrap_or_default() {
                     let mut v = serde_json::to_value(v).map_err(|_| err("E_PATCH_VALUE", dir))?;
                     expand_fields(&mut v, env, dir)?;
-                    flatten(vec![k], v, &self.replace_paths, &mut defs)
+                    flatten(vec![k], v, &self.replace_paths, &mut defs);
                 }
                 for path in &self.replace_paths {
                     if !defs
@@ -384,13 +396,13 @@ impl Fragment {
                     list.compile(i, env, dir, &mut defs, &mut origins)?;
                 }
                 for key in self.unset_paths {
-                    defs.push((Selector::Field(key), None))
+                    defs.push((Selector::Field(key), None));
                 }
                 for key in self.null_paths {
                     if matches!(fmt, Format::Toml | Format::Ini) {
                         return Err(err("E_PATCH_VALUE", dir));
                     }
-                    defs.push((Selector::Field(key), Some(Value::Null)))
+                    defs.push((Selector::Field(key), Some(Value::Null)));
                 }
                 fmt
             }
@@ -406,7 +418,7 @@ impl Fragment {
         }
         for (selector, value) in defs {
             if let Selector::Field(k) = &selector {
-                validate_key(k, dir)?
+                validate_key(k, dir)?;
             }
             let key = serde_json::to_string(&selector).map_err(|_| err("E_FIELD_PATH", dir))?;
             if group
@@ -501,6 +513,80 @@ impl Groups {
         rows: &[Row],
         active: impl Fn(&str) -> bool,
     ) -> R<()> {
+        self.include_withdrawn(ledger, active);
+        self.check_ownership(env, ledger, others, rows)?;
+        for (p, g) in &mut self.0 {
+            if g.atoms.values().all(|a| a.action == "release") {
+                continue;
+            }
+            let exists_on_disk = physical(p)?.is_some();
+            let text = if exists_on_disk {
+                read_doc(p)?
+            } else {
+                String::new()
+            };
+            let prior = ledger.shared.get(p);
+            let selectors = g
+                .atoms
+                .values()
+                .map(|a| (&a.selector, Some(&a.adoption)))
+                .chain(prior.into_iter().flat_map(|c| {
+                    c.atoms
+                        .iter()
+                        .filter(|(k, _)| !g.atoms.contains_key(*k))
+                        .map(|(_, a)| (&a.selector, None))
+                }));
+            document::disjoint(&text, selectors).map_err(|_| err("E_BLOCK_OVERLAP", p))?;
+            let mut preview = text.clone();
+            let mut ordered = g.atoms.iter_mut().collect::<Vec<_>>();
+            ordered.sort_by_key(|(_, op)| op.order);
+            for (key, op) in ordered {
+                if op.action == "release" {
+                    continue;
+                }
+                if !exists_on_disk && !op.withdrawn && op.if_missing == IfMissing::Skip {
+                    op.action = "skipped";
+                    continue;
+                }
+                let (old, _, exists) = op
+                    .edit(g.format, &text, None)
+                    .map_err(|_| err("E_SHARED_FORMAT", p))?;
+                if op.origin.is_some() && !exists && op.base.is_none() {
+                    op.created = true;
+                }
+                op.migration = op
+                    .adoption
+                    .proof(&text, &op.selector)
+                    .map_err(|_| err("E_BLOCK_ADOPTION", p))?;
+                op.decide(
+                    old,
+                    prior.and_then(|c| c.atoms.get(key)),
+                    env.prefer_repo,
+                    exists_on_disk,
+                    p,
+                )?;
+                if matches!(op.action, "publish" | "prune") {
+                    preview = op
+                        .edit(g.format, &preview, Some(&op.value))
+                        .map_err(|_| err("E_SHARED_FORMAT", p))?
+                        .1;
+                }
+            }
+            if g.changes_target() {
+                check_replace(p)?;
+            }
+            if let Some(lock) = &g.lock
+                && g.atoms
+                    .values()
+                    .any(|a| matches!(a.action, "record" | "publish" | "prune" | "forget"))
+            {
+                check_lock(lock, g.lock_create)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn include_withdrawn(&mut self, ledger: &Ledger, active: impl Fn(&str) -> bool) {
         for (p, c) in &ledger.shared {
             for (k, a) in &c.atoms {
                 if !active(&a.unit) {
@@ -525,7 +611,7 @@ impl Groups {
                     if_missing: IfMissing::Create,
                     origin: None,
                     migration: None,
-                    adoption: Default::default(),
+                    adoption: document::Adoption::default(),
                     selector: a.selector.clone(),
                     base: a.base.clone(),
                     local: None,
@@ -546,6 +632,14 @@ impl Groups {
                 });
             }
         }
+    }
+    fn check_ownership(
+        &self,
+        env: &Env,
+        ledger: &Ledger,
+        others: &BTreeMap<String, Ledger>,
+        rows: &[Row],
+    ) -> R<()> {
         for (p, g) in &self.0 {
             if std::iter::once(p).chain(g.lock.as_ref()).any(|k| {
                 (env.isolated && !k.starts_with(&env.home))
@@ -594,117 +688,6 @@ impl Groups {
                 .any(|(p, g)| overlap(&r.target, p) || overlap_opt(g.lock.as_deref(), &r.target))
             {
                 return Err(err("E_OWNER_CONFLICT", &r.target));
-            }
-        }
-        for (p, g) in &mut self.0 {
-            if g.atoms.values().all(|a| a.action == "release") {
-                continue;
-            }
-            let exists_on_disk = physical(p)?.is_some();
-            let text = if exists_on_disk {
-                read_doc(p)?
-            } else {
-                String::new()
-            };
-            let prior = ledger.shared.get(p);
-            let selectors = g
-                .atoms
-                .values()
-                .map(|a| (&a.selector, Some(&a.adoption)))
-                .chain(prior.into_iter().flat_map(|c| {
-                    c.atoms
-                        .iter()
-                        .filter(|(k, _)| !g.atoms.contains_key(*k))
-                        .map(|(_, a)| (&a.selector, None))
-                }));
-            document::disjoint(&text, selectors).map_err(|_| err("E_BLOCK_OVERLAP", p))?;
-            let mut preview = text.clone();
-            let mut ordered = g.atoms.iter_mut().collect::<Vec<_>>();
-            ordered.sort_by_key(|(_, op)| op.order);
-            for (key, op) in ordered {
-                if op.action == "release" {
-                    continue;
-                }
-                if !exists_on_disk && !op.withdrawn && op.if_missing == IfMissing::Skip {
-                    op.action = "skipped";
-                    continue;
-                }
-                let (old, _, exists) = op
-                    .edit(g.format, &text, None)
-                    .map_err(|_| err("E_SHARED_FORMAT", p))?;
-                if op.origin.is_some() && !exists && op.base.is_none() {
-                    op.created = true;
-                }
-                op.migration = op
-                    .adoption
-                    .proof(&text, &op.selector)
-                    .map_err(|_| err("E_BLOCK_ADOPTION", p))?;
-                let hash = fingerprint(&old);
-                op.local = old.is_some().then(|| hash.clone());
-                if op.action == "remove" {
-                    op.action = if old.is_none() {
-                        "forget"
-                    } else if op.base.as_ref() == Some(&hash) {
-                        "prune"
-                    } else {
-                        "E_LOCAL_DRIFT"
-                    };
-                } else {
-                    let local = if old.is_some() || op.base.is_some() || op.value.is_none() {
-                        Some(&hash)
-                    } else {
-                        None
-                    };
-                    op.action = match compare(&op.desired, op.base.as_ref(), local) {
-                        Difference::Equal { repair_base: false }
-                            if prior
-                                .and_then(|c| c.atoms.get(key))
-                                .is_some_and(|a| a.on_remove == op.on_remove) =>
-                        {
-                            "ok"
-                        }
-                        Difference::Equal { .. } => "record",
-                        Difference::Create | Difference::RepoUpdate => "publish",
-                        Difference::Conflict => "E_CONFLICT",
-                        Difference::LocalDrift => "E_LOCAL_DRIFT",
-                        Difference::Unbaselined => "E_UNBASELINED",
-                    };
-                }
-                if env.prefer_repo
-                    && !op.withdrawn
-                    && matches!(op.action, "E_CONFLICT" | "E_UNBASELINED" | "E_LOCAL_DRIFT")
-                {
-                    op.action = "publish";
-                }
-                if op.migration.is_some()
-                    && (matches!(op.action, "ok" | "record")
-                        || (op.action == "E_UNBASELINED" && op.adoption.pins(&old)))
-                {
-                    op.action = "publish";
-                }
-                if op.private
-                    && exists_on_disk
-                    && !disk(situ_pal::is_private(p), p)?
-                    && matches!(op.action, "ok" | "record")
-                {
-                    op.action = "publish";
-                }
-                if matches!(op.action, "publish" | "prune") {
-                    preview = op
-                        .edit(g.format, &preview, Some(&op.value))
-                        .map_err(|_| err("E_SHARED_FORMAT", p))?
-                        .1;
-                }
-            }
-            if g.changes_target() {
-                check_replace(p)?;
-            }
-            if let Some(lock) = &g.lock
-                && g.atoms
-                    .values()
-                    .any(|a| matches!(a.action, "record" | "publish" | "prune" | "forget"))
-            {
-                check_lock(lock, g.lock_create)?;
             }
         }
         Ok(())
@@ -915,46 +898,8 @@ impl Groups {
                 }
                 let prior = physical(p)?;
                 let before_text = read_doc(p)?;
-                let mut text = before_text.clone();
-                document::disjoint(
-                    &text,
-                    l.shared[p]
-                        .atoms
-                        .iter()
-                        .map(|(k, a)| (&a.selector, g.atoms.get(k).map(|op| &op.adoption))),
-                )
-                .map_err(|_| err("E_BLOCK_OVERLAP", p))?;
-                let mut ordered = g
-                    .atoms
-                    .values()
-                    .filter(|a| !matches!(a.action, "release" | "skipped"))
-                    .collect::<Vec<_>>();
-                ordered.sort_by_key(|op| op.order);
-                for op in &ordered {
-                    if op
-                        .adoption
-                        .proof(&before_text, &op.selector)
-                        .map_err(|_| err("E_BLOCK_ADOPTION", p))?
-                        != op.migration
-                    {
-                        return Err(err("E_TARGET_CHANGED", p));
-                    }
-                    let (old, _, _) = op
-                        .edit(g.format, &before_text, None)
-                        .map_err(|_| err("E_SHARED_FORMAT", p))?;
-                    if old.as_ref().map(|_| fingerprint(&old)) != op.local {
-                        return Err(err("E_TARGET_CHANGED", p));
-                    }
-                }
-                for op in ordered {
-                    let change = matches!(op.action, "publish" | "prune").then_some(&op.value);
-                    if change.is_some() {
-                        let (_, next, _) = op
-                            .edit(g.format, &text, change)
-                            .map_err(|_| err("E_SHARED_FORMAT", p))?;
-                        text = next;
-                    }
-                }
+                let text = render_group(g, p, l, &before_text)?;
+
                 if g.changes_target() {
                     check_replace(p)?;
                     let m = metadata(p)?;
@@ -1022,6 +967,67 @@ impl Groups {
     }
 }
 impl Op {
+    fn decide(
+        &mut self,
+        old: Option<Value>,
+        prior: Option<&Owner>,
+        prefer_repo: bool,
+        exists_on_disk: bool,
+        p: &Path,
+    ) -> R<()> {
+        let hash = fingerprint(&old);
+        if self.action == "remove" {
+            self.action = if old.is_none() {
+                "forget"
+            } else if self.base.as_ref() == Some(&hash) {
+                "prune"
+            } else {
+                "E_LOCAL_DRIFT"
+            };
+        } else {
+            let local = if old.is_some() || self.base.is_some() || self.value.is_none() {
+                Some(&hash)
+            } else {
+                None
+            };
+            self.action = match compare(&self.desired, self.base.as_ref(), local) {
+                Difference::Equal { repair_base: false }
+                    if prior.is_some_and(|a| a.on_remove == self.on_remove) =>
+                {
+                    "ok"
+                }
+                Difference::Equal { .. } => "record",
+                Difference::Create | Difference::RepoUpdate => "publish",
+                Difference::Conflict => "E_CONFLICT",
+                Difference::LocalDrift => "E_LOCAL_DRIFT",
+                Difference::Unbaselined => "E_UNBASELINED",
+            };
+        }
+        if prefer_repo
+            && !self.withdrawn
+            && matches!(
+                self.action,
+                "E_CONFLICT" | "E_UNBASELINED" | "E_LOCAL_DRIFT"
+            )
+        {
+            self.action = "publish";
+        }
+        if self.migration.is_some()
+            && (matches!(self.action, "ok" | "record")
+                || (self.action == "E_UNBASELINED" && self.adoption.pins(&old)))
+        {
+            self.action = "publish";
+        }
+        self.local = old.map(|_| hash);
+        if self.private
+            && exists_on_disk
+            && !disk(situ_pal::is_private(p), p)?
+            && matches!(self.action, "ok" | "record")
+        {
+            self.action = "publish";
+        }
+        Ok(())
+    }
     fn edit(
         &self,
         fmt: Format,
@@ -1071,17 +1077,61 @@ fn check_replace(p: &Path) -> R<()> {
     Ok(())
 }
 
+fn render_group(g: &Group, p: &Path, ledger: &Ledger, before_text: &str) -> R<String> {
+    let mut text = before_text.to_owned();
+    document::disjoint(
+        &text,
+        ledger.shared[p]
+            .atoms
+            .iter()
+            .map(|(k, a)| (&a.selector, g.atoms.get(k).map(|op| &op.adoption))),
+    )
+    .map_err(|_| err("E_BLOCK_OVERLAP", p))?;
+    let mut ordered = g
+        .atoms
+        .values()
+        .filter(|a| !matches!(a.action, "release" | "skipped"))
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|op| op.order);
+    for op in &ordered {
+        if op
+            .adoption
+            .proof(before_text, &op.selector)
+            .map_err(|_| err("E_BLOCK_ADOPTION", p))?
+            != op.migration
+        {
+            return Err(err("E_TARGET_CHANGED", p));
+        }
+        let (old, _, _) = op
+            .edit(g.format, before_text, None)
+            .map_err(|_| err("E_SHARED_FORMAT", p))?;
+        if old.as_ref().map(|_| fingerprint(&old)) != op.local {
+            return Err(err("E_TARGET_CHANGED", p));
+        }
+    }
+    for op in ordered {
+        let change = matches!(op.action, "publish" | "prune").then_some(&op.value);
+        if change.is_some() {
+            let (_, next, _) = op
+                .edit(g.format, &text, change)
+                .map_err(|_| err("E_SHARED_FORMAT", p))?;
+            text = next;
+        }
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod watch_observation_tests {
     use super::*;
 
     #[test]
-    fn unrelated_effect_does_not_inspect_an_unwatched_document() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn unrelated_effect_does_not_inspect_an_unwatched_document() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("inaccessible-settings");
         // A directory in place of the document makes an accidental read fail
         // deterministically regardless of the platform or the caller's UID.
-        fs::create_dir(&path).unwrap();
+        fs::create_dir(&path).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let groups = Groups(BTreeMap::from([(
             path.clone(),
             Group {
@@ -1091,7 +1141,13 @@ mod watch_observation_tests {
                 atoms: BTreeMap::new(),
             },
         )]));
-        assert!(groups.observed_hashes(|p| p != path).unwrap().is_empty());
+        assert!(
+            groups
+                .observed_hashes(|p| p != path)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                .is_empty()
+        );
         assert!(groups.observed_hashes(|p| p == path).is_err());
+        Ok(())
     }
 }

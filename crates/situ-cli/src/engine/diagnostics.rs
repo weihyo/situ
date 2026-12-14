@@ -1,5 +1,5 @@
 //! Public report boundary. Never probe a target or invoke a plugin to explain a result.
-use super::*;
+use super::{BTreeMap, BTreeSet, Cli, Command, Path, PathBuf, Value, digest, fs, json};
 use toml_edit::{Document, Item};
 
 fn list<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
@@ -25,9 +25,20 @@ struct ReadStamp {
 // File planning can read manifests on Rayon workers. Keep no manifest payload here.
 static READS: std::sync::Mutex<BTreeMap<PathBuf, ReadStamp>> =
     std::sync::Mutex::new(BTreeMap::new());
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(crate) fn clear_reads() {
-    READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(crate) fn parse_manifest<T: serde::de::DeserializeOwned>(
     path: &Path,
     content: &str,
@@ -39,7 +50,9 @@ pub(crate) fn parse_manifest<T: serde::de::DeserializeOwned>(
         .err()
         .and_then(|e: &toml::de::Error| e.span())
         .and_then(|s| position(path, content, s.start));
-    let mut reads = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut reads = READS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let stamp = reads.entry(path.into()).or_insert(ReadStamp {
         hash,
         invalid: None,
@@ -49,7 +62,14 @@ pub(crate) fn parse_manifest<T: serde::de::DeserializeOwned>(
     if invalid.is_some() {
         stamp.invalid = invalid;
     }
+    drop(reads);
     result
+}
+fn home_relative(literal: &str) -> Option<&str> {
+    const HOME: &str = "${home}/";
+    literal
+        .strip_prefix(HOME)
+        .or_else(|| literal.strip_prefix("~/"))
 }
 fn position(path: &Path, src: &str, byte: usize) -> Option<Value> {
     let prefix = src.get(..byte)?;
@@ -69,11 +89,10 @@ fn resource<'a>(doc: &'a Item, v: &Value, home: Option<&Path>) -> Option<&'a Ite
     let target = Path::new(field(v, "target")?);
     let mut matches = (0..).map_while(|i| rs.get(i)).filter(|r| {
         r.get("target").and_then(Item::as_str).is_some_and(|t| {
-            if let Some(rel) = t.strip_prefix("${home}/").or_else(|| t.strip_prefix("~/")) {
-                home.is_some_and(|h| h.join(rel) == target)
-            } else {
-                Path::new(t) == target
-            }
+            home_relative(t).map_or_else(
+                || Path::new(t) == target,
+                |rel| home.is_some_and(|h| h.join(rel) == target),
+            )
         })
     });
     let first = matches.next()?;
@@ -89,7 +108,11 @@ struct Sources {
 }
 impl Sources {
     fn new(cli: &Cli) -> Option<Self> {
-        let reads = std::mem::take(&mut *READS.lock().unwrap_or_else(|e| e.into_inner()));
+        let reads = std::mem::take(
+            &mut *READS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         if reads.is_empty() {
             return None;
         }
@@ -110,12 +133,12 @@ impl Sources {
             let units = doc
                 .get("units")
                 .and_then(Item::as_table_like)
-                .map(|t| {
+                .map_or_default(|t| {
                     t.iter()
                         .filter_map(|(name, v)| Some((name.to_owned(), PathBuf::from(v.as_str()?))))
                         .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                });
+
             this.units.extend(
                 units
                     .into_iter()
@@ -249,7 +272,8 @@ impl Sources {
         };
         let home = self.home.clone();
         let mut found = None;
-        for manifest in self.units.values().cloned().collect::<BTreeSet<_>>() {
+        let manifests = self.units.values().cloned().collect::<BTreeSet<_>>();
+        for manifest in manifests {
             let Some(doc) = self.source(&manifest) else {
                 continue;
             };
@@ -271,10 +295,7 @@ impl Sources {
                 };
                 let resolved = if role == "source" {
                     manifest.parent()?.join(literal)
-                } else if let Some(rel) = literal
-                    .strip_prefix("${home}/")
-                    .or_else(|| literal.strip_prefix("~/"))
-                {
+                } else if let Some(rel) = home_relative(literal) {
                     let Some(home) = home.as_ref() else {
                         continue;
                     };
@@ -379,9 +400,8 @@ impl Sources {
     }
 }
 
-fn argv(cli: &Cli, only: Option<&str>, tail: &[&str]) -> Vec<String> {
-    let (command, tail) = tail.split_first().expect("a resolution has a command");
-    let mut a = vec!["situ".into(), (*command).into(), "--json".into()];
+fn argv(cli: &Cli, only: Option<&str>, command: &str, tail: &[&str]) -> Vec<String> {
+    let mut a = vec!["situ".into(), command.into(), "--json".into()];
     let mut option = |key: &str, value: &str| {
         if value.starts_with('-') {
             a.push(format!("{key}={value}"));
@@ -407,14 +427,20 @@ fn argv(cli: &Cli, only: Option<&str>, tail: &[&str]) -> Vec<String> {
     if let Some(id) = only {
         option("--only", id);
     }
-    a.extend(tail.iter().map(|s| s.to_string()));
+    a.extend(tail.iter().map(ToString::to_string));
     a
 }
 fn resolution(id: &str, policy: &str, args: Vec<String>) -> Value {
-    json!({"id":id,"policy":policy,"argv":args})
+    json!({"id":id,"policy":policy,"argv":Value::from(args)})
 }
-fn preview_args(cli: &Cli, v: &Value, atom: Option<&str>, cmd: &[&str]) -> Vec<String> {
-    let mut a = argv(cli, atom, cmd);
+fn preview_args(
+    cli: &Cli,
+    v: &Value,
+    atom: Option<&str>,
+    command: &str,
+    tail: &[&str],
+) -> Vec<String> {
+    let mut a = argv(cli, atom, command, tail);
     let unit = field(v, "unit").or_else(|| field(v, "id")?.split_once('/').map(|p| p.0));
     let units: &[String] = match &cli.command {
         Command::Plan { units, .. }
@@ -445,13 +471,13 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
     let code = field(v, "code").unwrap_or("");
     let id = field(v, "id").or_else(|| field(v, "target"));
     let mut out = vec![];
-    let mut add = |label, scope, tail: &[&str]| {
-        let args = if matches!(tail.first(), Some(&"plan" | &"pull-diff")) {
-            preview_args(cli, v, scope, tail)
+    let mut add = |label, scope, command: &str, tail: &[&str]| {
+        let args = if matches!(command, "plan" | "pull-diff") {
+            preview_args(cli, v, scope, command, tail)
         } else {
-            argv(cli, scope, tail)
+            argv(cli, scope, command, tail)
         };
-        out.push(resolution(label, "ask_user", args))
+        out.push(resolution(label, "ask_user", args));
     };
     match code {
         "E_CONFLICT"
@@ -465,64 +491,59 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
                 && !v.get("resource").is_some_and(Value::is_null) =>
         {
             if !(v["kind"] == "link" && v["base"].is_null()) {
-                add("prefer-repo", id, &["plan", "--prefer-repo"]);
+                add("prefer-repo", id, "plan", &["--prefer-repo"]);
             }
-            if v["pull_source"] != false
-                && v["reversible"] != false
-                && !(v["kind"] == "file" && v["local"].is_null())
-                && v.get("pull").is_none_or(|p| !p.is_null())
-                && field(v, "id")
-                    .filter(|s| s.split('/').nth(1) == Some("store"))
-                    .is_none_or(|id| sources.and_then(|s| s.store_can_pull(id)) == Some(true))
-            {
-                add("prefer-local", id, &["pull-diff", "--prefer-local"]);
+            if can_import(v, sources) {
+                add("prefer-local", id, "pull-diff", &["--prefer-local"]);
             }
         }
         "E_PLAN_CHANGED" => match &cli.command {
             Command::Apply { .. } => {
-                let mut tail = vec!["plan"];
+                let mut tail = Vec::new();
                 if cli.prefer_repo {
                     tail.push("--prefer-repo");
                 }
-                add("refresh-plan", cli.only.as_deref(), &tail);
+                add("refresh-plan", cli.only.as_deref(), "plan", &tail);
             }
             Command::Pull { only_drift, .. } => {
-                let mut tail = vec!["pull-diff"];
+                let mut tail = Vec::new();
                 if *only_drift {
                     tail.push("--only-drift");
                 }
                 if cli.prefer_local {
                     tail.push("--prefer-local");
                 }
-                add("refresh-pull-plan", cli.only.as_deref(), &tail);
+                add("refresh-pull-plan", cli.only.as_deref(), "pull-diff", &tail);
             }
             Command::Sync { .. } => {
                 add(
                     "refresh-sync-plan",
                     cli.only.as_deref(),
-                    &["sync", "--plan"],
+                    "sync",
+                    &["--plan"],
                 );
             }
             _ => {}
         },
         "E_ADOPT_SIDE" => {
             if let Some(atom) = id.or_else(|| field(v, "file")) {
-                add("review-baseline", Some(atom), &["plan"]);
+                add("review-baseline", Some(atom), "plan", &[]);
             }
         }
         "E_WORKTREE_MISMATCH" => {
             if let Some(from) = field(v, "writer_worktree") {
-                add("switch-writer", None, &["switch-writer", "--from", from]);
+                add("switch-writer", None, "switch-writer", &["--from", from]);
             }
         }
-        "E_UNTRUSTED_REPO" => add("review-and-trust", None, &["trust"]),
+        "E_UNTRUSTED_REPO" => add("review-and-trust", None, "trust", &[]),
         "E_PLUGIN_MISSING" => {
-            add("restore-plugin", None, &["plugin", "sync"]);
+            add("restore-plugin", None, "plugin", &["sync"]);
             if let (Some(id), Some(d)) = (id, field(v, "receipt_digest")) {
                 add(
                     "abandon-orphan",
                     None,
-                    &["abandon-orphan", id, "--expect-receipt", d],
+                    "abandon-orphan",
+                    &[id, "--expect-receipt", d],
                 );
             }
         }
@@ -531,21 +552,12 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
                 id,
                 field(&v["evidence"], "intent_digest").or_else(|| field(v, "intent_digest")),
             ) {
-                for side in [
-                    if code == "E_STORE_OUTCOME_UNKNOWN"
-                        || (code == "E_CLEANUP_OUTCOME_UNKNOWN"
-                            && id.split('/').nth(1) == Some("store"))
-                    {
-                        "committed"
-                    } else {
-                        "settled"
-                    },
-                    "not_committed",
-                ] {
+                for side in [confirmed_side(code, id), "not_committed"] {
                     add(
                         side,
                         None,
-                        &["confirm", id, "--outcome", side, "--expect-intent", d],
+                        "confirm",
+                        &[id, "--outcome", side, "--expect-intent", d],
                     );
                 }
             }
@@ -553,36 +565,9 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
         _ => {}
     }
     if out.is_empty() {
-        if matches!(cli.command, Command::Validate | Command::Describe { .. })
-            || code.starts_with("E_MANIFEST")
-        {
-            out.push(resolution(
-                "validate-after-repair",
-                "safe_auto",
-                argv(cli, None, &["validate"]),
-            ));
-        } else {
-            out.push(resolution(
-                "inspect-after-repair",
-                "ask_user",
-                preview_args(
-                    cli,
-                    v,
-                    id.or(cli.only.as_deref()),
-                    if matches!(
-                        cli.command,
-                        Command::Pull { .. } | Command::PullDiff { .. } | Command::Watch { .. }
-                    ) {
-                        &["pull-diff"]
-                    } else if matches!(cli.command, Command::Health { .. }) {
-                        &["health"]
-                    } else {
-                        &["plan"]
-                    },
-                ),
-            ));
-        }
+        out.push(after_repair(cli, v, id, code));
     }
+
     out
 }
 fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
@@ -605,7 +590,7 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
         } => ("pull", units, true),
         _ => return None,
     };
-    let mut tail = vec![cmd];
+    let mut tail = Vec::new();
     if cli.prefer_repo {
         tail.push("--prefer-repo");
     }
@@ -623,7 +608,7 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
     Some(resolution(
         cmd,
         "ask_user",
-        argv(cli, cli.only.as_deref(), &tail),
+        argv(cli, cli.only.as_deref(), cmd, &tail),
     ))
 }
 
@@ -753,24 +738,9 @@ fn collect(
     let pull_atoms = out
         .pointer("/pull/atoms")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let pulled_file = |target: Option<&str>| -> bool {
-        target.is_some_and(|t| {
-            pull_atoms.iter().any(|a| {
-                a["action"] == "pull"
-                    && a.get("target").and_then(Value::as_str) == Some(t)
-                    && a.get("atom").is_none()
-            })
-        })
-    };
-    let pulled_shared = |target: &str, atom: &str| -> bool {
-        pull_atoms.iter().any(|a| {
-            a["action"] == "pull"
-                && a.get("target").and_then(Value::as_str) == Some(target)
-                && a.get("atom").and_then(Value::as_str) == Some(atom)
-        })
-    };
+        .map_or(&[][..], Vec::as_slice);
+    collect_files(out, pull_atoms, &mut push);
+
     let pulled_live = |id: Option<&str>| -> bool {
         id.is_some_and(|id| {
             pull_atoms
@@ -778,148 +748,12 @@ fn collect(
                 .any(|a| a["action"] == "pull" && a.get("id").and_then(Value::as_str) == Some(id))
         })
     };
-    for v in list(out, "files") {
-        if field(v, "action") == Some("E_LOCAL_DRIFT") && pulled_file(field(v, "target")) {
-            continue;
-        }
-        push(pick(
-            v,
-            &[
-                "unit",
-                "target",
-                "resource",
-                "kind",
-                "base",
-                "local",
-                "desired",
-                "action",
-                "backup",
-                "pull_source",
-                "redacted",
-            ],
-        ));
-    }
-    for key in ["items", "atoms", "blocked", "checks"] {
-        for v in list(out, key) {
-            push(v.clone());
-        }
-    }
-    if let Some(groups) = out["shared"].as_object() {
-        for (p, g) in groups {
-            for (atom_key, op) in g["atoms"].as_object().into_iter().flatten() {
-                if field(op, "action") == Some("E_LOCAL_DRIFT") && pulled_shared(p, atom_key) {
-                    continue;
-                }
-                let mut item = pick(
-                    op,
-                    &[
-                        "id",
-                        "unit",
-                        "resource",
-                        "selector",
-                        "action",
-                        "withdrawn",
-                        "pull",
-                        "reversible",
-                        "base",
-                        "local",
-                        "desired",
-                    ],
-                );
-                item["target"] = json!(p);
-                push(item);
-            }
-        }
-    }
+
+    collect_live(out, &pulled_live, &mut push);
+
+    collect_outcomes(out, phase, &mut push);
     let live = &out["live"];
-    for key in ["jobs", "removals"] {
-        for j in list(live, key) {
-            if key == "jobs"
-                && field(j, "decision") == Some("E_LOCAL_DRIFT")
-                && pulled_live(field(j, "id"))
-            {
-                continue;
-            }
-            let mut item = pick(
-                j,
-                &[
-                    "id",
-                    "stage",
-                    "action",
-                    "decision",
-                    "plugin",
-                    "intent_digest",
-                ],
-            );
-            if let Some(d) = j
-                .pointer("/evidence/intent_digest")
-                .filter(|v| v.is_string())
-            {
-                item["intent_digest"] = d.clone();
-            }
-            if let Some(issue) =
-                list(live, "issues").find(|i| i["id"] == j["id"] && i["code"] == j["decision"])
-                && let Some(obj) = issue.as_object()
-            {
-                item.as_object_mut().unwrap().extend(obj.clone());
-            }
-            push(item);
-        }
-    }
-    for i in list(live, "issues") {
-        if !list(live, "jobs").any(|j| i["id"] == j["id"] && i["code"] == j["decision"]) {
-            push(i.clone());
-        }
-    }
-    if out.get("code").is_some()
-        && !["items", "blocked"]
-            .iter()
-            .any(|key| list(out, key).any(|v| v["code"] == out["code"] && v["file"] == out["file"]))
-    {
-        push(pick(
-            out,
-            &[
-                "code",
-                "io_kind",
-                "file",
-                "origin",
-                "resource",
-                "unit",
-                "id",
-                "target",
-                "receipt_digest",
-                "intent_digest",
-                "writer_worktree",
-                "manifest",
-            ],
-        ));
-    }
-    for v in list(out, "mapped") {
-        let mut item = if v.is_object() {
-            v.clone()
-        } else {
-            json!({"target":v})
-        };
-        item["status"] = if out["preview"] == true || list(out, "blocked").next().is_some() {
-            json!("mapped")
-        } else {
-            json!("recorded")
-        };
-        push(item);
-    }
-    for (key, status) in [("abandoned", "abandoned"), ("confirmed", "confirmed")] {
-        if let Some(id) = field(out, key) {
-            let mut item = pick(out, &["outcome"]);
-            item["id"] = json!(id);
-            item["status"] = json!(status);
-            push(item);
-        }
-    }
-    for p in list(out, "completed") {
-        if !list(out, "items").any(|i| i["id"] == *p || i["target"] == *p || i["file"] == *p) {
-            push(json!({"target":p,"status":if phase=="pull"{"pulled"}else{"completed"}}));
-        }
-    }
+
     warnings.extend(list(out, "warnings").chain(list(live, "warnings")).cloned());
     if out["worktree_mismatch"] == true {
         warnings.push(json!({"code":"W_WORKTREE_MISMATCH","message":"This repository is not the registered writer for this state directory."}));
@@ -930,6 +764,10 @@ fn collect(
         }
     }
 }
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(crate) fn report(cli: &Cli, mut output: Value, status: u8) -> Value {
     if !output.is_object() {
         output = json!({"result":output});
@@ -992,8 +830,235 @@ pub(crate) fn report(cli: &Cli, mut output: Value, status: u8) -> Value {
             .entry(field(item, "status").unwrap_or("reported"))
             .or_insert(0usize) += 1;
     }
-    output["summary"] = json!({"exit_code":status,"outcome":match status{0=>"success",1 if items.iter().any(|i|matches!(field(i,"status"),Some("applied"|"pruned"|"pulled"|"acknowledged"|"removed"|"completed"|"recorded"|"released")))=>"partial",1=>"failed",2=>"pending",3=>"blocked",_=>"failed"},"items":items.len(),"unchanged":unchanged,"warnings":warnings.len(),"by_status":counts});
+    output["summary"] = json!({"exit_code":status,"outcome":match status{0=>"success",1 if items.iter().any(|i|matches!(field(i,"status"),Some("applied"|"pruned"|"pulled"|"acknowledged"|"removed"|"completed"|"recorded"|"released")))=>"partial",2=>"pending",3=>"blocked",_=>"failed"},"items":items.len(),"unchanged":unchanged,"warnings":warnings.len(),"by_status":counts});
     output["items"] = json!(items);
     output["warnings"] = json!(warnings);
     output
+}
+
+fn after_repair(cli: &Cli, v: &Value, id: Option<&str>, code: &str) -> Value {
+    if matches!(cli.command, Command::Validate | Command::Describe { .. })
+        || code.starts_with("E_MANIFEST")
+    {
+        resolution(
+            "validate-after-repair",
+            "safe_auto",
+            argv(cli, None, "validate", &[]),
+        )
+    } else {
+        resolution(
+            "inspect-after-repair",
+            "ask_user",
+            preview_args(
+                cli,
+                v,
+                id.or(cli.only.as_deref()),
+                if matches!(
+                    cli.command,
+                    Command::Pull { .. } | Command::PullDiff { .. } | Command::Watch { .. }
+                ) {
+                    "pull-diff"
+                } else if matches!(cli.command, Command::Health { .. }) {
+                    "health"
+                } else {
+                    "plan"
+                },
+                &[],
+            ),
+        )
+    }
+}
+
+fn can_import(v: &Value, sources: Option<&mut Sources>) -> bool {
+    v["pull_source"] != false
+        && v["reversible"] != false
+        && !(v["kind"] == "file" && v["local"].is_null())
+        && v.get("pull").is_none_or(|p| !p.is_null())
+        && field(v, "id")
+            .filter(|s| s.split('/').nth(1) == Some("store"))
+            .is_none_or(|id| sources.and_then(|s| s.store_can_pull(id)) == Some(true))
+}
+
+fn collect_files(out: &Value, pull_atoms: &[Value], push: &mut impl FnMut(Value)) {
+    let pulled_file = |target: Option<&str>| -> bool {
+        target.is_some_and(|t| {
+            pull_atoms.iter().any(|a| {
+                a["action"] == "pull"
+                    && a.get("target").and_then(Value::as_str) == Some(t)
+                    && a.get("atom").is_none()
+            })
+        })
+    };
+    let pulled_shared = |target: &str, atom: &str| -> bool {
+        pull_atoms.iter().any(|a| {
+            a["action"] == "pull"
+                && a.get("target").and_then(Value::as_str) == Some(target)
+                && a.get("atom").and_then(Value::as_str) == Some(atom)
+        })
+    };
+
+    for v in list(out, "files") {
+        if field(v, "action") == Some("E_LOCAL_DRIFT") && pulled_file(field(v, "target")) {
+            continue;
+        }
+        push(pick(
+            v,
+            &[
+                "unit",
+                "target",
+                "resource",
+                "kind",
+                "base",
+                "local",
+                "desired",
+                "action",
+                "backup",
+                "pull_source",
+                "redacted",
+            ],
+        ));
+    }
+    for key in ["items", "atoms", "blocked", "checks"] {
+        for v in list(out, key) {
+            push(v.clone());
+        }
+    }
+    if let Some(groups) = out["shared"].as_object() {
+        for (p, g) in groups {
+            for (atom_key, op) in g["atoms"].as_object().into_iter().flatten() {
+                if field(op, "action") == Some("E_LOCAL_DRIFT") && pulled_shared(p, atom_key) {
+                    continue;
+                }
+                let mut item = pick(
+                    op,
+                    &[
+                        "id",
+                        "unit",
+                        "resource",
+                        "selector",
+                        "action",
+                        "withdrawn",
+                        "pull",
+                        "reversible",
+                        "base",
+                        "local",
+                        "desired",
+                    ],
+                );
+                item["target"] = json!(p);
+                push(item);
+            }
+        }
+    }
+}
+
+fn collect_live(
+    out: &Value,
+    pulled_live: &impl Fn(Option<&str>) -> bool,
+    push: &mut impl FnMut(Value),
+) {
+    let live = &out["live"];
+    for key in ["jobs", "removals"] {
+        for j in list(live, key) {
+            if key == "jobs"
+                && field(j, "decision") == Some("E_LOCAL_DRIFT")
+                && pulled_live(field(j, "id"))
+            {
+                continue;
+            }
+            let mut item = pick(
+                j,
+                &[
+                    "id",
+                    "stage",
+                    "action",
+                    "decision",
+                    "plugin",
+                    "intent_digest",
+                ],
+            );
+            if let Some(d) = j
+                .pointer("/evidence/intent_digest")
+                .filter(|v| v.is_string())
+            {
+                item["intent_digest"] = d.clone();
+            }
+            if let Some(issue) =
+                list(live, "issues").find(|i| i["id"] == j["id"] && i["code"] == j["decision"])
+                && let Some(obj) = issue.as_object()
+                && let Some(fields) = item.as_object_mut()
+            {
+                fields.extend(obj.clone());
+            }
+
+            push(item);
+        }
+    }
+    for i in list(live, "issues") {
+        if !list(live, "jobs").any(|j| i["id"] == j["id"] && i["code"] == j["decision"]) {
+            push(i.clone());
+        }
+    }
+}
+
+fn collect_outcomes(out: &Value, phase: &str, push: &mut impl FnMut(Value)) {
+    if out.get("code").is_some()
+        && !["items", "blocked"]
+            .iter()
+            .any(|key| list(out, key).any(|v| v["code"] == out["code"] && v["file"] == out["file"]))
+    {
+        push(pick(
+            out,
+            &[
+                "code",
+                "io_kind",
+                "file",
+                "origin",
+                "resource",
+                "unit",
+                "id",
+                "target",
+                "receipt_digest",
+                "intent_digest",
+                "writer_worktree",
+                "manifest",
+            ],
+        ));
+    }
+    for v in list(out, "mapped") {
+        let mut item = if v.is_object() {
+            v.clone()
+        } else {
+            json!({"target":v})
+        };
+        item["status"] = if out["preview"] == true || list(out, "blocked").next().is_some() {
+            json!("mapped")
+        } else {
+            json!("recorded")
+        };
+        push(item);
+    }
+    for (key, status) in [("abandoned", "abandoned"), ("confirmed", "confirmed")] {
+        if let Some(id) = field(out, key) {
+            let mut item = pick(out, &["outcome"]);
+            item["id"] = json!(id);
+            item["status"] = json!(status);
+            push(item);
+        }
+    }
+    for p in list(out, "completed") {
+        if !list(out, "items").any(|i| i["id"] == *p || i["target"] == *p || i["file"] == *p) {
+            push(json!({"target":p,"status":if phase=="pull"{"pulled"}else{"completed"}}));
+        }
+    }
+}
+
+fn confirmed_side(code: &str, id: &str) -> &'static str {
+    if code == "E_STORE_OUTCOME_UNKNOWN"
+        || (code == "E_CLEANUP_OUTCOME_UNKNOWN" && id.split('/').nth(1) == Some("store"))
+    {
+        "committed"
+    } else {
+        "settled"
+    }
 }

@@ -1,3 +1,6 @@
+//! Diagnostic locations and executable resolutions.
+#![forbid(unsafe_code)]
+use anyhow::Context as _;
 use serde_json::Value;
 use std::{
     fs,
@@ -12,24 +15,24 @@ struct Fixture {
     state: PathBuf,
 }
 impl Fixture {
-    fn new(unit: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().canonicalize().unwrap();
+    fn new(unit: &str) -> anyhow::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().canonicalize()?;
         let repo = p.join("repo");
         let home = p.join("home");
         let state = p.join("state");
-        fs::create_dir_all(repo.join("u")).unwrap();
-        fs::create_dir(&home).unwrap();
-        fs::write(repo.join("situ.toml"), "repo_id='diag'\n[units]\nu='u'\n").unwrap();
-        fs::write(repo.join("u/unit.toml"), unit).unwrap();
-        Self {
+        fs::create_dir_all(repo.join("u"))?;
+        fs::create_dir(&home)?;
+        fs::write(repo.join("situ.toml"), "repo_id='diag'\n[units]\nu='u'\n")?;
+        fs::write(repo.join("u/unit.toml"), unit)?;
+        Ok(Self {
             _dir: dir,
             repo,
             home,
             state,
-        }
+        })
     }
-    fn run(&self, args: &[&str], status: i32) -> Output {
+    fn run(&self, args: &[&str], status: i32) -> anyhow::Result<Output> {
         let out = Command::new(env!("CARGO_BIN_EXE_situ"))
             .arg("--repo")
             .arg(&self.repo)
@@ -38,140 +41,166 @@ impl Fixture {
             .arg("--state-dir")
             .arg(&self.state)
             .args(args)
-            .output()
-            .unwrap();
+            .output()?;
         assert_eq!(out.status.code(), Some(status), "{out:?}");
-        out
+        Ok(out)
     }
 }
-fn doc(out: Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap()
+fn doc(out: &Output) -> anyhow::Result<Value> {
+    Ok(serde_json::from_slice(&out.stdout)?)
 }
-fn follow(res: &Value, status: i32) -> Value {
+fn follow(res: &Value, status: i32) -> anyhow::Result<Value> {
     assert_eq!(res["policy"], "ask_user");
-    let argv = res["argv"].as_array().unwrap();
+    let argv = res["argv"].as_array().context("expected an array")?;
     assert_eq!(argv[0], "situ");
     let out = Command::new(env!("CARGO_BIN_EXE_situ"))
-        .args(argv[1..].iter().map(|s| s.as_str().unwrap()))
-        .output()
-        .unwrap();
+        .args(
+            argv[1..]
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .context("expected string arguments")?,
+        )
+        .output()?;
     assert_eq!(out.status.code(), Some(status), "{out:?}");
-    doc(out)
+    doc(&out)
 }
 #[test]
-fn static_issues_point_to_the_actual_manifest_spans_even_in_event_mode() {
+fn static_issues_point_to_the_actual_manifest_spans_even_in_event_mode() -> anyhow::Result<()> {
     let f = Fixture::new(
         "[unit]\nname='u'\n# [[resources]] is not a declaration\n\n[[resources]]\ntype='file'\ntarget='${home}/never'\n",
-    );
-    let v = doc(f.run(&["validate", "--json"], 3));
+    )?;
+    let v = doc(&f.run(&["validate", "--json"], 3)?)?;
     let i = &v["items"][0];
     assert_eq!(i["code"], "E_RESOURCE_SOURCE");
     assert_eq!(i["origin"]["line"], 5);
     assert_eq!(i["origin"]["column"], 1);
     assert_eq!(
         i["origin"]["file"],
-        f.repo.join("u/unit.toml").to_str().unwrap()
+        f.repo
+            .join("u/unit.toml")
+            .to_str()
+            .context("expected a UTF-8 fixture path")?
     );
     assert_eq!(v["summary"]["by_status"]["blocked"], 1);
     fs::write(
         f.repo.join("u/unit.toml"),
         "[unit]\nname='u'\n\n  @invalid = 'PRIVATE_INVALID_TOML'\n",
-    )
-    .unwrap();
-    let out = f.run(&["validate", "--json-events"], 3);
-    let s = String::from_utf8(out.stdout).unwrap();
+    )?;
+    let out = f.run(&["validate", "--json-events"], 3)?;
+    let s = String::from_utf8(out.stdout)?;
     assert!(!s.contains("PRIVATE_INVALID_TOML"));
     let events = s
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(events.first().unwrap()["event"], "preflight");
-    assert_eq!(events.last().unwrap()["event"], "summary");
-    let v = &events.last().unwrap()["data"];
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(
+        events.first().context("missing expected item")?["event"],
+        "preflight"
+    );
+    assert_eq!(
+        events.last().context("missing expected item")?["event"],
+        "summary"
+    );
+    let v = &events.last().context("missing expected item")?["data"];
     let i = &v["items"][0];
     assert_eq!(i["code"], "E_MANIFEST_INVALID");
     assert_eq!(i["origin"]["line"], 4);
     assert_eq!(i["origin"]["column"], 3);
-    assert_eq!(*v, doc(f.run(&["validate", "--json"], 3)));
+    assert_eq!(*v, doc(&f.run(&["validate", "--json"], 3)?)?);
     assert!(!f.state.exists());
+    Ok(())
 }
 #[test]
-fn approved_side_choice_changes_only_one_atom_and_expires_if_that_atom_changes() {
+fn approved_side_choice_changes_only_one_atom_and_expires_if_that_atom_changes()
+-> anyhow::Result<()> {
     let f = Fixture::new(
         "[unit]\nname='u'\n[[resources]]\ntype='file'\nsource='a'\ntarget='${home}/a'\ndirection='two_way'\nsensitive=true\n[[resources]]\ntype='file'\nsource='b'\ntarget='${home}/b'\ndirection='two_way'\n",
-    );
+    )?;
     for name in ["a", "b"] {
-        fs::write(f.repo.join("u").join(name), "PRIVATE_REPO").unwrap();
-        fs::write(f.home.join(name), "PRIVATE_LOCAL").unwrap();
+        fs::write(f.repo.join("u").join(name), "PRIVATE_REPO")?;
+        fs::write(f.home.join(name), "PRIVATE_LOCAL")?;
     }
-    let raw = f.run(&["plan", "--json"], 3).stdout;
-    assert_eq!(raw.iter().filter(|&&b| b == b'\n').count(), 1);
-    assert_eq!(raw, f.run(&["plan", "--json"], 3).stdout);
-    let blocked: Value = serde_json::from_slice(&raw).unwrap();
+    let raw = f.run(&["plan", "--json"], 3)?.stdout;
+    assert_eq!(raw.split(|&b| b == b'\n').count() - 1, 1);
+    assert_eq!(raw, f.run(&["plan", "--json"], 3)?.stdout);
+    let blocked: Value = serde_json::from_slice(&raw)?;
     assert!(!blocked.to_string().contains("PRIVATE_"));
-    let items = blocked["items"].as_array().unwrap();
+    let items = blocked["items"].as_array().context("expected an array")?;
     assert_eq!(items.len(), 2);
     let a = items
         .iter()
-        .find(|i| i["target"] == f.home.join("a").to_str().unwrap())
-        .unwrap();
+        .find(|i| i["target"] == f.home.join("a").to_string_lossy().as_ref())
+        .context("missing expected item")?;
     assert_eq!(a["origin"]["line"], 3);
     assert_eq!(a["local"], "[redacted]");
     assert!(
         blocked["files"]
             .as_array()
-            .unwrap()
+            .context("missing expected item")?
             .iter()
             .any(|r| r["target"] == a["target"] && r["local"] == "[redacted]")
     );
-    let rs = a["resolutions"].as_array().unwrap();
-    let repo = rs.iter().find(|r| r["id"] == "prefer-repo").unwrap();
-    let local = rs.iter().find(|r| r["id"] == "prefer-local").unwrap();
-    let preview = follow(repo, 0);
+    let rs = a["resolutions"].as_array().context("expected an array")?;
+    let repo = rs
+        .iter()
+        .find(|r| r["id"] == "prefer-repo")
+        .context("missing expected item")?;
+    let local = rs
+        .iter()
+        .find(|r| r["id"] == "prefer-local")
+        .context("missing expected item")?;
+    let preview = follow(repo, 0)?;
     let stale = &preview["resolutions"][0];
     assert!(
         stale["argv"]
             .as_array()
-            .unwrap()
+            .context("missing expected item")?
             .contains(&preview["plan_digest"])
     );
-    fs::write(f.home.join("a"), "PRIVATE_NEW").unwrap();
-    assert_eq!(follow(stale, 3)["code"], "E_PLAN_CHANGED");
-    let preview = follow(local, 0);
+    fs::write(f.home.join("a"), "PRIVATE_NEW")?;
+    assert_eq!(follow(stale, 3)?["code"], "E_PLAN_CHANGED");
+    let preview = follow(local, 0)?;
     let approved = &preview["resolutions"][0];
     assert!(
         approved["argv"]
             .as_array()
-            .unwrap()
+            .context("missing expected item")?
             .contains(&preview["plan_digest"])
     );
-    let done = follow(approved, 0);
+    let done = follow(approved, 0)?;
     assert!(!done.to_string().contains("PRIVATE_"));
-    assert_eq!(fs::read(f.repo.join("u/a")).unwrap(), b"PRIVATE_NEW");
-    assert_eq!(fs::read(f.repo.join("u/b")).unwrap(), b"PRIVATE_REPO");
-    assert_eq!(fs::read(f.home.join("b")).unwrap(), b"PRIVATE_LOCAL");
-    fs::write(f.home.join("a"), "PRIVATE_WATCH").unwrap();
-    let watch = doc(f.run(
+    assert_eq!(fs::read(f.repo.join("u/a"))?, b"PRIVATE_NEW");
+    assert_eq!(fs::read(f.repo.join("u/b"))?, b"PRIVATE_REPO");
+    assert_eq!(fs::read(f.home.join("b"))?, b"PRIVATE_LOCAL");
+    fs::write(f.home.join("a"), "PRIVATE_WATCH")?;
+    let watch = doc(&f.run(
         &[
             "watch",
             "--once",
             "u",
             "--only",
-            f.home.join("a").to_str().unwrap(),
+            f.home
+                .join("a")
+                .to_str()
+                .context("expected a UTF-8 fixture path")?,
             "--json-events",
         ],
         0,
-    ));
+    )?)?;
     assert_eq!(watch["summary"]["items"], 1);
     assert_eq!(watch["atoms"][0]["local"], "[redacted]");
-    assert_eq!(fs::read(f.repo.join("u/a")).unwrap(), b"PRIVATE_NEW");
-    let args = watch["resolutions"][0]["argv"].as_array().unwrap();
+    assert_eq!(fs::read(f.repo.join("u/a"))?, b"PRIVATE_NEW");
+    let args = watch["resolutions"][0]["argv"]
+        .as_array()
+        .context("expected an array")?;
     assert!(args.contains(&watch["plan_digest"]));
     assert!(args.iter().any(|v| v == "--only-drift"));
+    Ok(())
 }
 
 #[test]
-fn shared_resolution_from_reverse_preview_never_scopes_by_selector_alone() {
+fn shared_resolution_from_reverse_preview_never_scopes_by_selector_alone() -> anyhow::Result<()> {
     let body = |name: &str| {
         format!(
             "[[resources]]\ntype='patch'\ndirection='two_way'\nformat='json'\ntarget='${{home}}/{name}'\nlock_strategy={{file='${{home}}/{name}.lock'}}\n[resources.set]\nzoom=1\n"
@@ -181,178 +210,192 @@ fn shared_resolution_from_reverse_preview_never_scopes_by_selector_alone() {
         "[unit]\nname='u'\n{}{}",
         body("first"),
         body("second")
-    ));
+    ))?;
     let bytes = br#"{"zoom":2,"unowned":"PRIVATE_SIBLING"}"#;
     for n in ["first", "second"] {
-        fs::write(f.home.join(n), bytes).unwrap();
-        fs::write(f.home.join(format!("{n}.lock")), "").unwrap();
+        fs::write(f.home.join(n), bytes)?;
+        fs::write(f.home.join(format!("{n}.lock")), "")?;
     }
-    let blocked = doc(f.run(&["pull-diff", "--json"], 3));
+    let blocked = doc(&f.run(&["pull-diff", "--json"], 3)?)?;
     assert!(!blocked.to_string().contains("PRIVATE_SIBLING"));
     let first = blocked["items"]
         .as_array()
-        .unwrap()
+        .context("missing expected item")?
         .iter()
-        .find(|v| v["target"] == f.home.join("first").to_str().unwrap())
-        .unwrap();
+        .find(|v| v["target"] == f.home.join("first").to_string_lossy().as_ref())
+        .context("missing expected item")?;
     let preview = follow(
         first["resolutions"]
             .as_array()
-            .unwrap()
+            .context("missing expected item")?
             .iter()
             .find(|r| r["id"] == "prefer-repo")
-            .unwrap(),
+            .context("missing expected item")?,
         0,
-    );
-    let done = follow(&preview["resolutions"][0], 0);
+    )?;
+    let done = follow(&preview["resolutions"][0], 0)?;
     assert!(!done.to_string().contains("PRIVATE_SIBLING"));
-    let after: Value = serde_json::from_slice(&fs::read(f.home.join("first")).unwrap()).unwrap();
+    let after: Value = serde_json::from_slice(&fs::read(f.home.join("first"))?)?;
     assert_eq!(after["zoom"], 1);
     assert_eq!(after["unowned"], "PRIVATE_SIBLING");
-    assert_eq!(fs::read(f.home.join("second")).unwrap(), bytes);
+    assert_eq!(fs::read(f.home.join("second"))?, bytes);
+    Ok(())
 }
 
 #[test]
-fn health_never_echoes_plugin_text_and_static_validation_defers_the_probe() {
-    let f = Fixture::new("[unit]\nname='u'\n[[effects]]\nname='check'\neffector='fixture'\n");
+fn health_never_echoes_plugin_text_and_static_validation_defers_the_probe() -> anyhow::Result<()> {
+    let f = Fixture::new("[unit]\nname='u'\n[[effects]]\nname='check'\neffector='fixture'\n")?;
     let dir = f.repo.join("lua/fixture");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("init.lua"), "return situ.effector({})").unwrap();
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("init.lua"), "return situ.effector({})")?;
     fs::write(
         dir.join("health.lua"),
         "return function(req) return {checks={situ.health.error('PRIVATE_UNOWNED')}} end",
-    )
-    .unwrap();
-    let static_doc = doc(f.run(&["validate", "--json"], 0));
+    )?;
+    let static_doc = doc(&f.run(&["validate", "--json"], 0)?)?;
     assert_eq!(static_doc["items"][0]["status"], "deferred");
     assert!(!f.state.exists());
-    f.run(&["trust"], 0);
-    let out = f.run(&["health", "--json-events"], 3);
-    let text = String::from_utf8(out.stdout).unwrap();
+    f.run(&["trust"], 0)?;
+    let out = f.run(&["health", "--json-events"], 3)?;
+    let text = String::from_utf8(out.stdout)?;
     assert!(!text.contains("PRIVATE_UNOWNED"));
-    let event: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let event: Value = serde_json::from_str(text.lines().last().context("missing expected item")?)?;
     let item = &event["data"]["items"][0];
     assert_eq!(item["status"], "blocked");
     assert_eq!(item["origin"]["line"], 3);
-    assert!(!item["resolutions"].as_array().unwrap().is_empty());
+    assert_ne!(
+        item["resolutions"]
+            .as_array()
+            .context("expected an array")?
+            .as_slice(),
+        Vec::<Value>::new()
+    );
+    Ok(())
 }
 
 #[test]
-fn writer_mismatch_streams_a_nonfatal_warning_without_suggesting_a_write() {
+fn writer_mismatch_streams_a_nonfatal_warning_without_suggesting_a_write() -> anyhow::Result<()> {
     let mut f = Fixture::new(
         "[unit]\nname='u'\n[[resources]]\ntype='file'\ncontent='initial'\ntarget='${home}/file'\n",
-    );
-    f.run(&["apply"], 0);
+    )?;
+    f.run(&["apply"], 0)?;
     let other = f.repo.with_file_name("other");
-    fs::rename(&f.repo, &other).unwrap();
+    fs::rename(&f.repo, &other)?;
     f.repo = other;
     let unit = f.repo.join("u/unit.toml");
-    let src = fs::read_to_string(&unit).unwrap();
-    fs::write(unit, src.replace("initial", "changed")).unwrap();
-    let out = f.run(&["plan", "--json-events"], 0);
-    let events = std::str::from_utf8(&out.stdout)
-        .unwrap()
+    let src = fs::read_to_string(&unit)?;
+    fs::write(unit, src.replace("initial", "changed"))?;
+    let out = f.run(&["plan", "--json-events"], 0)?;
+    let events = std::str::from_utf8(&out.stdout)?
         .lines()
-        .map(|s| serde_json::from_str::<Value>(s).unwrap())
-        .collect::<Vec<_>>();
-    let warning = &events.iter().find(|e| e["event"] == "warning").unwrap()["data"];
-    let report = &events.last().unwrap()["data"];
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let warning = &events
+        .iter()
+        .find(|e| e["event"] == "warning")
+        .context("missing expected item")?["data"];
+    let report = &events.last().context("missing expected item")?["data"];
     assert_eq!(warning["code"], "W_WORKTREE_MISMATCH");
-    assert!(report["warnings"].as_array().unwrap().contains(warning));
+    assert!(
+        report["warnings"]
+            .as_array()
+            .context("expected an array")?
+            .contains(warning)
+    );
     assert_eq!(report["summary"]["exit_code"], 0);
     assert!(report["resolutions"].is_null());
-    assert_eq!(fs::read(f.home.join("file")).unwrap(), b"initial");
+    assert_eq!(fs::read(f.home.join("file"))?, b"initial");
+    Ok(())
 }
 
 #[test]
-fn init_completions_human_output_static_validation_and_skill_events() {
-    let dir = tempfile::tempdir().unwrap();
+fn init_completions_human_output_static_validation_and_skill_events() -> anyhow::Result<()> {
+    const INVALID: &str = "[unit]\nname='example'\n[[resources]]\ntype='file'\nsource='greeting.txt'\ntarget='${home}/g'\nwhen={feature='missing'}\n";
+    let dir = tempfile::tempdir()?;
     let repo = dir.path().join("fresh");
     let home = dir.path().join("home");
     let state = dir.path().join("state");
-    fs::create_dir(&home).unwrap();
+    fs::create_dir(&home)?;
 
     // situ init scaffolds a valid repo.
     let init = Command::new(env!("CARGO_BIN_EXE_situ"))
-        .args(["--repo", repo.to_str().unwrap(), "--json", "init"])
-        .output()
-        .unwrap();
+        .args([
+            "--repo",
+            repo.to_str().context("expected a UTF-8 fixture path")?,
+            "--json",
+            "init",
+        ])
+        .output()?;
     assert_eq!(init.status.code(), Some(0));
-    let init_doc = doc(init);
+    let init_doc = doc(&init)?;
     assert_eq!(init_doc["initialized"], true);
 
     // situ validate passes on scaffolded repo and catches static feature/os mistakes.
     let ok = Command::new(env!("CARGO_BIN_EXE_situ"))
-        .args(["--repo", repo.to_str().unwrap(), "--json", "validate"])
-        .output()
-        .unwrap();
+        .args([
+            "--repo",
+            repo.to_str().context("expected a UTF-8 fixture path")?,
+            "--json",
+            "validate",
+        ])
+        .output()?;
     assert_eq!(ok.status.code(), Some(0));
 
     // Human mode renders readable summary and unified diff.
     let human_plan = Command::new(env!("CARGO_BIN_EXE_situ"))
         .args([
             "--repo",
-            repo.to_str().unwrap(),
+            repo.to_str().context("expected a UTF-8 fixture path")?,
             "--home",
-            home.to_str().unwrap(),
+            home.to_str().context("expected a UTF-8 fixture path")?,
             "--state-dir",
-            state.to_str().unwrap(),
+            state.to_str().context("expected a UTF-8 fixture path")?,
             "--human",
             "plan",
             "--diff",
         ])
-        .output()
-        .unwrap();
+        .output()?;
     assert_eq!(human_plan.status.code(), Some(0));
-    let text = String::from_utf8(human_plan.stdout).unwrap();
+    let text = String::from_utf8(human_plan.stdout)?;
     assert!(text.contains("situ: success"), "{text}");
     assert!(text.contains("+Hello from situ"), "{text}");
     assert!(text.contains("plan_digest:"), "{text}");
 
     // Static validate catches unknown when.feature without touching state.
-    fs::write(
-        repo.join("example/unit.toml"),
-        "[unit]\nname='example'\n[[resources]]\ntype='file'\nsource='greeting.txt'\ntarget='${home}/g'\nwhen={feature='missing'}\n",
-    )
-    .unwrap();
+
+    fs::write(repo.join("example/unit.toml"), INVALID)?;
     let bad = Command::new(env!("CARGO_BIN_EXE_situ"))
-        .args(["--repo", repo.to_str().unwrap(), "--json", "validate"])
-        .output()
-        .unwrap();
+        .args([
+            "--repo",
+            repo.to_str().context("expected a UTF-8 fixture path")?,
+            "--json",
+            "validate",
+        ])
+        .output()?;
     assert_eq!(bad.status.code(), Some(3));
-    assert_eq!(doc(bad)["items"][0]["code"], "E_FEATURE_UNKNOWN");
+    assert_eq!(doc(&bad)?["items"][0]["code"], "E_FEATURE_UNKNOWN");
 
     // --json-events on skill emits pure valid NDJSON (no mixed plain text).
     let skill = Command::new(env!("CARGO_BIN_EXE_situ"))
         .args(["--json-events", "skill"])
-        .output()
-        .unwrap();
+        .output()?;
     assert_eq!(skill.status.code(), Some(0));
-    for line in String::from_utf8(skill.stdout).unwrap().lines() {
-        serde_json::from_str::<Value>(line).unwrap();
+    for line in String::from_utf8(skill.stdout)?.lines() {
+        serde_json::from_str::<Value>(line)?;
     }
 
     // --json-events on schema --lua-meta does not prepend stray preflight JSON.
     let meta = Command::new(env!("CARGO_BIN_EXE_situ"))
         .args(["--json-events", "schema", "--lua-meta"])
-        .output()
-        .unwrap();
+        .output()?;
     assert_eq!(meta.status.code(), Some(0));
-    assert!(
-        String::from_utf8(meta.stdout)
-            .unwrap()
-            .starts_with("---@meta")
-    );
+    assert!(String::from_utf8(meta.stdout)?.starts_with("---@meta"));
 
     // completions outputs shell script.
     let comp = Command::new(env!("CARGO_BIN_EXE_situ"))
         .args(["completions", "zsh"])
-        .output()
-        .unwrap();
+        .output()?;
     assert_eq!(comp.status.code(), Some(0));
-    assert!(
-        String::from_utf8(comp.stdout)
-            .unwrap()
-            .contains("#compdef situ")
-    );
+    assert!(String::from_utf8(comp.stdout)?.contains("#compdef situ"));
+    Ok(())
 }

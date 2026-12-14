@@ -1,6 +1,18 @@
 //! Offline, deliberately bounded vocabulary for plugin parameter validation. Do not ignore
 //! unknown assertion keywords: a plugin needing a richer schema cannot be approved by this host.
-use super::*;
+use super::{Path, R, Value, err};
+fn accepts_type(value: &Value, kind: &str) -> bool {
+    match kind {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
 pub(super) fn validate(schema: &Value, value: &Value, p: &Path) -> R<()> {
     fn visit(s: &Value, v: &Value, p: &Path, depth: u8) -> R<()> {
         let invalid = || err("E_PLUGIN_PARAMS", p);
@@ -14,18 +26,8 @@ pub(super) fn validate(schema: &Value, value: &Value, p: &Path) -> R<()> {
         let object = s.as_object().ok_or_else(unsupported)?;
         for (k, rule) in object {
             match k.as_str() {
-                "$schema" | "title" | "description" | "default" | "examples" => {}
                 "type" => {
-                    let accepts = |s: &str| match s {
-                        "object" => v.is_object(),
-                        "array" => v.is_array(),
-                        "string" => v.is_string(),
-                        "number" => v.is_number(),
-                        "integer" => v.is_i64() || v.is_u64(),
-                        "boolean" => v.is_boolean(),
-                        "null" => v.is_null(),
-                        _ => false,
-                    };
+                    let accepts = |s: &str| accepts_type(v, s);
                     if !rule.as_str().is_some_and(accepts)
                         && !rule
                             .as_array()
@@ -35,7 +37,7 @@ pub(super) fn validate(schema: &Value, value: &Value, p: &Path) -> R<()> {
                     }
                 }
                 "const" if rule != v => return Err(invalid()),
-                "const" => {}
+                "$schema" | "title" | "description" | "default" | "examples" | "const" => {}
                 "enum" => {
                     if !rule.as_array().ok_or_else(unsupported)?.contains(v) {
                         return Err(invalid());

@@ -1,8 +1,8 @@
-use super::*;
+use super::{Command, Context, Result, V, bail, ensure, field, json, run_input};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use plist::Value as P;
 
-const BATCH_ACCESS: &str = r#"ObjC.import('Foundation')
+const BATCH_ACCESS: &str = r"ObjC.import('Foundation')
 ObjC.import('CoreFoundation')
 function run(){
  const raw=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
@@ -42,7 +42,7 @@ function run(){
    }
  }
  return JSON.stringify(out)
-}"#;
+}";
 
 fn pack(v: &V) -> Result<P> {
     let x = &v["value"];
@@ -140,10 +140,8 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
         .iter()
         .map(|i| field(i, "key"))
         .collect::<Result<_>>()?;
-    let before = match read_batch(loc, &keys) {
-        Ok(v) => v,
-        Err(_) => {
-            return Ok(items
+    let Ok(before) = read_batch(loc, &keys) else {
+        return Ok(items
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| {
@@ -154,8 +152,8 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
                     }
                 })
                 .collect());
-        }
     };
+
     let mut replies = Vec::with_capacity(items.len());
     let mut ops_to_write = Vec::new();
     let mut write_indices = Vec::new();
@@ -183,19 +181,16 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
         replies.push(json!({"key": k, "op_id": id, "outcome": "unknown", "activation": "active"}));
     }
     if !ops_to_write.is_empty() {
-        match invoke(loc, &ops_to_write) {
-            Ok(observed) => {
-                for (slot_idx, actual) in write_indices.into_iter().zip(observed) {
-                    if actual == items[slot_idx]["value"] {
-                        replies[slot_idx]["outcome"] = json!("committed");
-                    } else {
-                        replies[slot_idx]["outcome"] = json!("unknown");
-                    }
+        if let Ok(observed) = invoke(loc, &ops_to_write) {
+            for (slot_idx, actual) in write_indices.into_iter().zip(observed) {
+                if actual == items[slot_idx]["value"] {
+                    replies[slot_idx]["outcome"] = json!("committed");
+                } else {
+                    replies[slot_idx]["outcome"] = json!("unknown");
                 }
             }
-            Err(_) => {
-                // Leave outcome as "unknown" for dispatched writes.
-            }
+        } else {
+            // Leave outcome as "unknown" for dispatched writes.
         }
     }
     Ok(replies)

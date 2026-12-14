@@ -80,6 +80,10 @@ fn emit(cli: &Cli, json_events: bool, use_human: bool, event: &Value) -> bool {
 
 /// Polling reads with stat-change fast-path. Read-only by default; when `pull_drift`
 /// is set, pulls stabilized baselined local-only drift using `--only-drift --expect-plan`.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn run(
     cli: &Cli,
     units: &[String],
@@ -101,13 +105,7 @@ pub(super) fn run(
     let mut idle_ticks = 0u32;
 
     loop {
-        if !once
-            && let Some((files, prev_stamp, all_file_backed)) = &cached_files
-            && *all_file_backed
-            && idle_ticks < 20
-            && !files.is_empty()
-            && stat_paths(files) == *prev_stamp
-        {
+        if !once && can_idle(cached_files.as_ref(), idle_ticks) {
             idle_ticks += 1;
             thread::sleep(Duration::from_millis(interval_ms));
             continue;
@@ -134,32 +132,8 @@ pub(super) fn run(
                         thread::sleep(Duration::from_millis(interval_ms));
                         continue;
                     }
-                    let pull_cmd = Command::Pull {
-                        units: units.into(),
-                        only_drift: true,
-                        expect_plan: Some(plan),
-                    };
-                    let (pull_report, pull_code) = match engine::run(cli, &pull_cmd) {
-                        Ok((mut out, c)) => {
-                            if json_events {
-                                out["event"] = json!(if c == 0 {
-                                    "watch_pulled"
-                                } else {
-                                    "watch_blocked"
-                                });
-                            }
-                            (out, c)
-                        }
-                        Err(Diagnostic(err_code, path, status, io_kind)) => {
-                            let mut err_obj =
-                                json!({"event":"watch_blocked","code":err_code,"file":path});
-                            if let Some(kind) = io_kind {
-                                err_obj["io_kind"] = json!(kind);
-                            }
-                            (err_obj, status)
-                        }
-                    };
-                    let pull_event = engine::report(cli, pull_report, pull_code);
+                    let (pull_event, pull_code) = pull(cli, units, plan, json_events);
+
                     prior_plan = None;
                     prior = None;
                     if pull_code == 0 {
@@ -184,32 +158,7 @@ pub(super) fn run(
                     && has_atoms
                     && let Some(plan) = report["plan_digest"].as_str()
                 {
-                    let mut argv = vec!["situ".to_owned()];
-                    push_opt(&mut argv, "--repo", &cli.repo.display().to_string());
-                    for (flag, path) in [("--home", &cli.home), ("--state-dir", &cli.state_dir)] {
-                        if let Some(path) = path {
-                            push_opt(&mut argv, flag, &path.display().to_string());
-                        }
-                    }
-                    if let Some(p) = &cli.profile {
-                        push_opt(&mut argv, "--profile", p);
-                    }
-                    for f in &cli.feature {
-                        push_opt(&mut argv, "--feature", f);
-                    }
-                    if let Some(only) = &cli.only {
-                        push_opt(&mut argv, "--only", only);
-                    }
-                    if cli.prefer_local {
-                        argv.push("--prefer-local".into());
-                    }
-                    argv.push("pull".into());
-                    if units.iter().any(|u| u.starts_with('-')) {
-                        argv.push("--".into());
-                    }
-                    argv.extend(units.iter().cloned());
-                    argv.extend(["--only-drift".into(), "--expect-plan".into(), plan.into()]);
-                    report["suggested_argv"] = json!(argv);
+                    report["suggested_argv"] = json!(suggest_pull(cli, units, plan));
                 }
                 if json_events {
                     report["event"] = json!(if code == 0 {
@@ -243,4 +192,69 @@ pub(super) fn run(
         prior = Some(event);
         thread::sleep(Duration::from_millis(interval_ms));
     }
+}
+
+fn pull(cli: &Cli, units: &[String], plan: String, json_events: bool) -> (Value, u8) {
+    let pull_cmd = Command::Pull {
+        units: units.into(),
+        only_drift: true,
+        expect_plan: Some(plan),
+    };
+    let (pull_report, pull_code) = match engine::run(cli, &pull_cmd) {
+        Ok((mut out, c)) => {
+            if json_events {
+                out["event"] = json!(if c == 0 {
+                    "watch_pulled"
+                } else {
+                    "watch_blocked"
+                });
+            }
+            (out, c)
+        }
+        Err(Diagnostic(err_code, path, status, io_kind)) => {
+            let mut err_obj = json!({"event":"watch_blocked","code":err_code,"file":path});
+            if let Some(kind) = io_kind {
+                err_obj["io_kind"] = json!(kind);
+            }
+            (err_obj, status)
+        }
+    };
+    let pull_event = engine::report(cli, pull_report, pull_code);
+    (pull_event, pull_code)
+}
+
+fn suggest_pull(cli: &Cli, units: &[String], plan: &str) -> Vec<String> {
+    let mut argv = vec!["situ".to_owned()];
+    push_opt(&mut argv, "--repo", &cli.repo.display().to_string());
+    for (flag, path) in [("--home", &cli.home), ("--state-dir", &cli.state_dir)] {
+        if let Some(path) = path {
+            push_opt(&mut argv, flag, &path.display().to_string());
+        }
+    }
+    if let Some(p) = &cli.profile {
+        push_opt(&mut argv, "--profile", p);
+    }
+    for f in &cli.feature {
+        push_opt(&mut argv, "--feature", f);
+    }
+    if let Some(only) = &cli.only {
+        push_opt(&mut argv, "--only", only);
+    }
+    if cli.prefer_local {
+        argv.push("--prefer-local".into());
+    }
+    argv.push("pull".into());
+    if units.iter().any(|u| u.starts_with('-')) {
+        argv.push("--".into());
+    }
+    argv.extend(units.iter().cloned());
+    argv.extend(["--only-drift".into(), "--expect-plan".into(), plan.into()]);
+
+    argv
+}
+
+fn can_idle(cache: Option<&(BTreeSet<PathBuf>, StatStamp, bool)>, idle_ticks: u32) -> bool {
+    cache.is_some_and(|(files, prev_stamp, all_file_backed)| {
+        *all_file_backed && idle_ticks < 20 && !files.is_empty() && stat_paths(files) == *prev_stamp
+    })
 }

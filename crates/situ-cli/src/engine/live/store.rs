@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BTreeMap, Claim, Deserialize, Difference, Env, Host, Job, Ledger, Path, R, Serialize, Task,
+    Value, compare, err, hash, json, next_id, removal,
+};
 use situ_core::store::{Outcome, Recovery, recover};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,34 +35,37 @@ fn address(j: &Job) -> String {
     hash(&json!([j.dir, j.plugin, j.params, payload(j).0]))
 }
 /// Never ask the new address what happened to a dispatch at the old address.
-pub(super) fn bind(j: &mut Job, s: &State, claims: &[Claim], e: &Env) -> R<()> {
-    let i = s.intent.as_ref().ok_or_else(|| err("E_LEDGER", &j.dir))?;
+pub(super) fn bind(job: &mut Job, s: &State, claims: &[Claim], e: &Env) -> R<()> {
+    let i = s.intent.as_ref().ok_or_else(|| err("E_LEDGER", &job.dir))?;
     let b = i
         .binding
         .as_ref()
-        .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &j.dir))?;
+        .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &job.dir))?;
     if hash(&json!(claims)) != b.claims_digest {
-        return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
+        return Err(err("E_STORE_OUTCOME_UNKNOWN", &job.dir));
     }
-    if address(j) != b.address_digest {
-        let original = b.meta.job(&j.id, claims, e)?;
+    if address(job) != b.address_digest {
+        let original = b.meta.job(&job.id, claims, e)?;
         if address(&original) != b.address_digest {
-            return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
+            return Err(err("E_STORE_OUTCOME_UNKNOWN", &job.dir));
         }
-        let goal = payload(j).1.clone();
-        let requested_address = address(j);
-        let declaration = std::mem::take(&mut j.declaration);
-        *j = original;
-        j.requested_address_digest = Some(requested_address);
-        j.declaration = declaration;
-        if let Task::Store { desired, .. } = &mut j.task {
+        let goal = payload(job).1.clone();
+        let requested_address = address(job);
+        let declaration = std::mem::take(&mut job.declaration);
+        *job = original;
+        job.requested_address_digest = Some(requested_address);
+        job.declaration = declaration;
+        if let Task::Store { desired, .. } = &mut job.task {
             *desired = goal;
         }
     }
     Ok(())
 }
 pub(super) fn check_binding(j: &Job, s: &State) -> R<()> {
-    let i = s.intent.as_ref().unwrap();
+    let i = s
+        .intent
+        .as_ref()
+        .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &j.dir))?;
     // A replacement cannot attest to its predecessor. An operator's digest-bound
     // not-committed confirmation is independent evidence; changed digests force a replan.
     if (j.action_digest != i.action_digest || j.auth_digest != i.auth_digest)
@@ -99,7 +105,7 @@ impl State {
         self.confirmed = Some((expected.into(), committed));
         Ok(())
     }
-    pub(super) fn unresolved(&self) -> bool {
+    pub(super) const fn unresolved(&self) -> bool {
         self.intent.is_some()
     }
 }
@@ -116,34 +122,37 @@ pub(super) fn item<'a>(r: &'a Value, key: &str) -> Option<&'a Value> {
 fn typed(v: &Value) -> bool {
     serde_json::from_value::<situ_protocol::TypedValue>(v.clone()).is_ok()
 }
-pub(super) fn read(j: &Job, h: &Host<'_>, s: &State) -> R<Read> {
-    let (key, desired) = payload(j);
-    if !typed(desired) {
-        return Err(err("E_STORE_TYPE", &j.dir));
-    }
-    let op = s.intent.as_ref().map(|i| i.op_id.as_str());
-    let resp = h.call(j, "read_batch", json!({"items":[{"key":key,"op_id":op}]}))?;
-    let r = item(&resp, key).ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
-    let v = r
-        .get("value")
-        .filter(|v| v.is_null() || typed(v))
-        .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
-    let outcome = if let Some(confirmed) = s.confirmed_outcome() {
-        confirmed
-    } else if op.is_some() && op == r["op_id"].as_str() {
-        match r["outcome"].as_str() {
+fn observed_outcome(state: &State, op: Option<&str>, response: &Value) -> Outcome {
+    state.confirmed_outcome().unwrap_or_else(|| {
+        if op.is_none() || op != response["op_id"].as_str() {
+            return Outcome::Unknown;
+        }
+        match response["outcome"].as_str() {
             Some("committed") => Outcome::Committed,
             Some("not_committed") => Outcome::NotCommitted,
             _ => Outcome::Unknown,
         }
-    } else {
-        Outcome::Unknown
-    };
+    })
+}
+pub(super) fn read(job: &Job, h: &Host<'_>, s: &State) -> R<Read> {
+    let (key, desired) = payload(job);
+    if !typed(desired) {
+        return Err(err("E_STORE_TYPE", &job.dir));
+    }
+    let op = s.intent.as_ref().map(|i| i.op_id.as_str());
+    let resp = h.call(job, "read_batch", json!({"items":[{"key":key,"op_id":op}]}))?;
+    let r = item(&resp, key).ok_or_else(|| err("E_PLUGIN_PROTOCOL", &job.dir))?;
+    let v = r
+        .get("value")
+        .filter(|v| v.is_null() || typed(v))
+        .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &job.dir))?;
+    let outcome = observed_outcome(s, op, r);
+
     if !matches!(
         r["activation"].as_str(),
         None | Some("active" | "pending_activation")
     ) {
-        return Err(err("E_PLUGIN_PROTOCOL", &j.dir));
+        return Err(err("E_PLUGIN_PROTOCOL", &job.dir));
     }
     Ok(Read {
         value: v.clone(),
@@ -156,13 +165,9 @@ fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Val
     let (_, desired) = payload(j);
     let goal = hash(desired);
     let evidence = json!({"base":s.base,"local":r.hash,"desired":goal,"op_id":s.intent.as_ref().map(|i|&i.op_id),"intent_digest":s.intent_digest(),"pending_activation":r.pending});
-    let decision = if let Some(i) = &s.intent {
-        match recover(
-            match r.outcome {
-                Outcome::Unknown => Outcome::Unknown,
-                Outcome::NotCommitted => Outcome::NotCommitted,
-                Outcome::Committed => Outcome::Committed,
-            },
+    if let Some(i) = &s.intent {
+        let recovery = match recover(
+            r.outcome,
             j.requested_address_digest.is_none()
                 && i.expected == r.hash
                 && i.desired == goal
@@ -173,8 +178,10 @@ fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Val
             Recovery::RetrySameId => "retry",
             Recovery::Replan => "replan",
             Recovery::BlockUnknown => "E_STORE_OUTCOME_UNKNOWN",
-        }
-    } else if r.pending {
+        };
+        return (recovery, evidence);
+    }
+    let decision = if r.pending {
         if s.base.as_ref() == Some(&goal) {
             "pending_activation"
         } else {
@@ -238,17 +245,8 @@ pub(super) fn read_many(jobs: &[&Job], h: &Host<'_>, l: &Ledger) -> R<BTreeMap<S
             .get("value")
             .filter(|v| v.is_null() || typed(v))
             .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
-        let outcome = if let Some(confirmed) = s.confirmed_outcome() {
-            confirmed
-        } else if op.is_some() && op == r["op_id"].as_str() {
-            match r["outcome"].as_str() {
-                Some("committed") => Outcome::Committed,
-                Some("not_committed") => Outcome::NotCommitted,
-                _ => Outcome::Unknown,
-            }
-        } else {
-            Outcome::Unknown
-        };
+        let outcome = observed_outcome(&s, op, r);
+
         if !matches!(
             r["activation"].as_str(),
             None | Some("active" | "pending_activation")
@@ -267,19 +265,24 @@ pub(super) fn read_many(jobs: &[&Job], h: &Host<'_>, l: &Ledger) -> R<BTreeMap<S
     }
     Ok(out)
 }
-pub(super) fn inspect_with_read(j: &mut Job, h: &Host<'_>, l: &Ledger, pre: Option<Read>) -> R<()> {
-    let s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+pub(super) fn inspect_with_read(
+    job: &mut Job,
+    h: &Host<'_>,
+    l: &Ledger,
+    pre: Option<Read>,
+) -> R<()> {
+    let s = l.live.stores.get(&job.id).cloned().unwrap_or_default();
     let r = match pre {
         Some(r) => r,
-        None => read(j, h, &s).map_err(|e| {
+        None => read(job, h, &s).map_err(|e| {
             if s.intent.is_some() {
-                err("E_STORE_OUTCOME_UNKNOWN", &j.dir)
+                err("E_STORE_OUTCOME_UNKNOWN", &job.dir)
             } else {
                 e
             }
         })?,
     };
-    (j.decision, j.evidence) = decide(j, &s, &r, h.e.prefer_repo);
+    (job.decision, job.evidence) = decide(job, &s, &r, h.e.prefer_repo);
     Ok(())
 }
 pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec<R<()>>> {
@@ -360,20 +363,20 @@ pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec
     h.save(l)?;
     Ok(outcomes)
 }
-pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
-    let mut s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
-    let r = read(j, h, &s).map_err(|e| {
+pub(super) fn commit(job: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
+    let mut s = l.live.stores.get(&job.id).cloned().unwrap_or_default();
+    let r = read(job, h, &s).map_err(|e| {
         if s.unresolved() {
-            err("E_STORE_OUTCOME_UNKNOWN", &j.dir)
+            err("E_STORE_OUTCOME_UNKNOWN", &job.dir)
         } else {
             e
         }
     })?;
-    let (decision, evidence) = decide(j, &s, &r, h.e.prefer_repo);
-    if decision != j.decision || evidence != j.evidence {
-        return Err(err("E_PLAN_CHANGED", &j.dir));
+    let (decision, evidence) = decide(job, &s, &r, h.e.prefer_repo);
+    if decision != job.decision || evidence != job.evidence {
+        return Err(err("E_PLAN_CHANGED", &job.dir));
     }
-    let (key, desired) = payload(j);
+    let (key, desired) = payload(job);
     let goal = hash(desired);
     s.confirmed = None;
     match decision {
@@ -388,41 +391,41 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
         }
         "replan" => {
             s.intent = None;
-            if j.requested_address_digest.is_some() && s.base.is_none() {
-                l.live.plugin_claims.remove(&j.id);
-                l.live.prune_meta.remove(&j.id);
+            if job.requested_address_digest.is_some() && s.base.is_none() {
+                l.live.plugin_claims.remove(&job.id);
+                l.live.prune_meta.remove(&job.id);
             }
         }
         "retry" | "apply" => {
             let id = if let Some(i) = &s.intent {
                 i.op_id.clone()
             } else {
-                next_id(l, &j.id)?
+                next_id(l, &job.id)?
             };
             s.intent = Some(Intent {
                 op_id: id.clone(),
                 expected: r.hash.clone(),
                 desired: goal.clone(),
-                action_digest: j.action_digest.clone(),
-                auth_digest: j.auth_digest.clone(),
+                action_digest: job.action_digest.clone(),
+                auth_digest: job.auth_digest.clone(),
                 binding: Some(Binding {
-                    address_digest: address(j),
-                    claims_digest: hash(&json!(j.claims)),
-                    meta: removal::Meta::capture(j),
+                    address_digest: address(job),
+                    claims_digest: hash(&json!(job.claims)),
+                    meta: removal::Meta::capture(job),
                 }),
             });
-            l.live.stores.insert(j.id.clone(), s.clone());
+            l.live.stores.insert(job.id.clone(), s.clone());
             h.save(l)?;
             let resp = h
                 .call(
-                    j,
+                    job,
                     "apply_batch",
                     json!({"items":[{"key":key,"expected":r.value,"op_id":id,"value":desired}]}),
                 )
-                .map_err(|_| err("E_STORE_OUTCOME_UNKNOWN", &j.dir))?;
+                .map_err(|_| err("E_STORE_OUTCOME_UNKNOWN", &job.dir))?;
             let reply = item(&resp, key)
                 .filter(|v| v["op_id"] == id)
-                .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &j.dir))?;
+                .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &job.dir))?;
             match reply["outcome"].as_str() {
                 Some("committed") => {
                     s.intent = None;
@@ -431,25 +434,25 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
                 }
                 Some("not_committed") => {
                     s.intent = None;
-                    l.live.stores.insert(j.id.clone(), s);
+                    l.live.stores.insert(job.id.clone(), s);
                     h.save(l)?;
-                    return Err(err("E_STORE_NOT_COMMITTED", &j.dir));
+                    return Err(err("E_STORE_NOT_COMMITTED", &job.dir));
                 }
-                _ => return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir)),
+                _ => return Err(err("E_STORE_OUTCOME_UNKNOWN", &job.dir)),
             }
         }
-        _ => return Err(err("E_PLAN_CHANGED", &j.dir)),
-    };
+        _ => return Err(err("E_PLAN_CHANGED", &job.dir)),
+    }
     let replan = decision == "replan"
         || decision == "repair_committed"
-            && (j.requested_address_digest.is_some()
+            && (job.requested_address_digest.is_some()
                 || s.base.as_ref() != Some(&goal)
                 || (!r.pending && r.hash.as_ref() != Some(&goal)));
-    l.live.stores.insert(j.id.clone(), s);
-    l.live.retired_store_keys.remove(&j.id);
+    l.live.stores.insert(job.id.clone(), s);
+    l.live.retired_store_keys.remove(&job.id);
     h.save(l)?;
     if replan {
-        return Err(err("E_REPLAN", &j.dir));
-    };
+        return Err(err("E_REPLAN", &job.dir));
+    }
     Ok(())
 }

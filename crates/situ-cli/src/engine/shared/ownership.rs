@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BTreeMap, Claims, Group, Groups, Ledger, Op, Owner, Path, R, Selector, Serialize, Value,
+    digest, err, fingerprint, json, read_doc,
+};
 
 fn record(l: &mut Ledger, p: &Path, g: &Group, key: &str, op: &Op, base: String, created: bool) {
     l.shared
@@ -94,7 +97,7 @@ impl Groups {
             }
             let base = [&a.value, &local]
                 .into_iter()
-                .find(|v| a.legacy_hash(v).as_deref() == Some(legacy_hash))
+                .find(|v| a.legacy_hash(v.as_ref()).as_deref() == Some(legacy_hash))
                 .map(fingerprint);
             let Some(base) = base.filter(|b| a.base.as_ref().is_none_or(|old| old == b)) else {
                 return Ok(None);
@@ -152,12 +155,11 @@ impl Op {
             Selector::KeyedOrder { .. } => None,
         }
     }
-    fn legacy_hash(&self, v: &Option<Value>) -> Option<String> {
+    fn legacy_hash(&self, v: Option<&Value>) -> Option<String> {
         match &self.selector {
-            Selector::Block { .. } => Some(digest(v.as_ref()?.as_str()?.as_bytes())),
-            Selector::Member { .. } => v.as_ref().map(|_| "present".into()),
+            Selector::Block { .. } => Some(digest(v?.as_str()?.as_bytes())),
+            Selector::Member { .. } => v.map(|_| "present".into()),
             _ => v
-                .as_ref()
                 .map(|v| digest(v.to_string().as_bytes()))
                 .or_else(|| self.value.is_none().then(|| "unset".into())),
         }

@@ -1,5 +1,9 @@
 //! Live-only plugin planning. Static CLI paths deserialize declarations but never enter here.
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Condition, Deserialize, Diagnostic, Difference, Env, Kind, Ledger,
+    OnRemove, Path, PathBuf, R, Root, Row, Serialize, Unit, Value, compare, control, digest, disk,
+    err, fs, io, json, ledgers, manifest, metadata, save, shared, valid_id,
+};
 use schemars::JsonSchema;
 mod dispatch;
 mod plan;
@@ -45,7 +49,7 @@ struct External {
     #[serde(default = "timeout")]
     timeout_ms: u64,
 }
-fn timeout() -> u64 {
+const fn timeout() -> u64 {
     15000
 }
 fn object() -> Value {
@@ -102,10 +106,7 @@ pub(super) fn normalize_store_value(v: &Value) -> (Value, bool) {
     {
         return (v.clone(), false);
     }
-    match to_typed_shorthand(v) {
-        Some(typed) => (typed, true),
-        None => (v.clone(), false),
-    }
+    to_typed_shorthand(v).map_or_else(|| (v.clone(), false), |typed| (typed, true))
 }
 
 /// Convert a wire `TypedValue` back into a native TOML/JSON shorthand value when unambiguous.
@@ -142,7 +143,8 @@ pub(super) struct Store {
     name: String,
     #[serde(default)]
     conflict_processes: Vec<String>,
-    store: String,
+    #[serde(rename = "store")]
+    plugin: String,
     #[serde(default)]
     on_remove: Option<OnRemove>,
     #[serde(default = "object")]
@@ -289,20 +291,21 @@ impl Claim {
         }
     }
     fn conflicts(&self, b: &Self) -> bool {
+        // Aliases on case-insensitive volumes need not have multiple links.
+        fn physical(p: &Path) -> io::Result<Option<(u64, u128)>> {
+            match fs::symlink_metadata(p) {
+                Ok(m) if m.is_file() => Ok(Some(situ_pal::file_identity(p)?.0)),
+                Ok(_) => Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
         match (self.path(), b.path()) {
             (Some(p), Some(q)) => {
                 if p.starts_with(q) || q.starts_with(p) {
                     return true;
                 }
-                // Aliases on case-insensitive volumes need not have multiple links.
-                fn physical(p: &Path) -> std::io::Result<Option<(u64, u128)>> {
-                    match fs::symlink_metadata(p) {
-                        Ok(m) if m.is_file() => Ok(Some(situ_pal::file_identity(p)?.0)),
-                        Ok(_) => Ok(None),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                        Err(e) => Err(e),
-                    }
-                }
+
                 match (physical(p), physical(q)) {
                     (Ok(a), Ok(b)) => a.is_some() && a == b,
                     _ => true,
@@ -314,19 +317,18 @@ impl Claim {
 }
 #[cfg(all(test, unix))]
 #[test]
-fn retained_plugin_and_file_claims_conflict_across_single_link_aliases() {
-    let temp = tempfile::tempdir().unwrap();
+fn retained_plugin_and_file_claims_conflict_across_single_link_aliases() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
     let directory = temp.path().join("volume");
-    fs::create_dir(&directory).unwrap();
+    fs::create_dir(&directory)?;
     let path = directory.join("file");
-    fs::write(&path, "content").unwrap();
+    fs::write(&path, "content")?;
     let mount = temp.path().join("alias");
-    std::os::unix::fs::symlink(&directory, &mount).unwrap();
+    std::os::unix::fs::symlink(&directory, &mount)?;
     let alias = mount.join("file");
-    assert_eq!(situ_pal::file_identity(&alias).unwrap().1, 1);
+    assert_eq!(situ_pal::file_identity(&alias)?.1, 1);
     let l: Ledger =
-        serde_json::from_value(json!({"schema_version":1,"writer_worktree":directory,"files":{}}))
-            .unwrap();
+        serde_json::from_value(json!({"schema_version":1,"writer_worktree":directory,"files":{}}))?;
     let mut other = l.clone();
     other
         .live
@@ -334,10 +336,12 @@ fn retained_plugin_and_file_claims_conflict_across_single_link_aliases() {
         .insert("unit/effect/owner".into(), vec![Claim::File(alias)]);
     assert_eq!(
         check_file_claims(&path, &l, &BTreeMap::from([("other".into(), other)]))
-            .unwrap_err()
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected failure"))?
             .0,
         "E_OWNER_CONFLICT"
     );
+    Ok(())
 }
 
 fn hash(v: &Value) -> String {
@@ -461,8 +465,8 @@ pub(super) fn health(e: &Env, r: &Root, l: &Ledger, selection: &[String]) -> R<V
         }
         let mut probe = || -> R<Value> {
             let h = Host::new(e, r, &j)?;
-            j.action_digest = h.action.clone();
-            j.auth_digest = h.auth.clone();
+            j.action_digest.clone_from(&h.action);
+            j.auth_digest.clone_from(&h.auth);
             h.health(&j)
         };
         match probe() {
@@ -482,7 +486,7 @@ pub(super) fn health(e: &Env, r: &Root, l: &Ledger, selection: &[String]) -> R<V
                 checks.push(json!({"id":j.id,"status":status,"check":{"status":status}}));
             }
             Err(Diagnostic(code, file, _, _)) => {
-                checks.push(json!({"id":j.id,"code":code,"file":file,"status":"blocked"}))
+                checks.push(json!({"id":j.id,"code":code,"file":file,"status":"blocked"}));
             }
         }
     }
@@ -608,11 +612,80 @@ impl Plan {
         }
         Ok(())
     }
+    fn commit_store_batch(
+        warnings: &mut Vec<Value>,
+        results: &mut Vec<Value>,
+        batch: &[&Job],
+        h: &Host<'_>,
+        ledger: &mut Ledger,
+        first_desc: &Value,
+        completed: &mut Vec<PathBuf>,
+    ) -> R<()> {
+        let j = batch[0];
+        let conflicts: BTreeSet<String> = batch
+            .iter()
+            .flat_map(|job| job.conflicts.iter().cloned())
+            .collect();
+        if !conflicts.is_empty() {
+            control::check_process_names(&conflicts, &j.dir)?;
+        }
+        for (offset, job) in batch.iter().enumerate() {
+            h.check(job)?;
+            let current = if offset == 0 {
+                first_desc.clone()
+            } else {
+                h.call(job, "describe", json!({}))?
+            };
+            if job.claims != plan::resolve_claims(job, h.e, &current)? {
+                return Err(err("E_PLAN_CHANGED", &job.dir));
+            }
+        }
+        let outcomes = store::commit_batch(batch, h, ledger)?;
+        for w in h.warnings.take() {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        let mut first_err: Option<Diagnostic> = None;
+        for (job, res) in batch.iter().zip(outcomes) {
+            match res {
+                Ok(()) => {
+                    let status = if ledger
+                        .live
+                        .stores
+                        .get(&job.id)
+                        .is_some_and(|s| s.pending_activation)
+                    {
+                        "pending_activation"
+                    } else {
+                        "applied"
+                    };
+                    results.push(json!({"id": job.id, "status": status}));
+                    completed.push(PathBuf::from(&job.id));
+                }
+                Err(diag) => {
+                    results.push(json!({
+                        "id": job.id,
+                        "status": "failed",
+                        "code": diag.0
+                    }));
+                    if first_err.is_none() {
+                        first_err = Some(diag);
+                    }
+                }
+            }
+        }
+        if let Some(err_diag) = first_err {
+            return Err(err_diag);
+        }
+        Ok(())
+    }
+
     pub(super) fn commit_jobs(
         &mut self,
         e: &Env,
         r: &Root,
-        l: &mut Ledger,
+        ledger: &mut Ledger,
         completed: &mut Vec<PathBuf>,
         groups: &shared::Groups,
     ) -> R<()> {
@@ -644,62 +717,15 @@ impl Plan {
                         let h = Host::new(e, r, j)?;
                         let first_desc = h.call(j, "describe", json!({}))?;
                         if first_desc["capabilities"]["batch"] == true {
-                            let conflicts: BTreeSet<String> = batch
-                                .iter()
-                                .flat_map(|job| job.conflicts.iter().cloned())
-                                .collect();
-                            if !conflicts.is_empty() {
-                                control::check_process_names(&conflicts, &j.dir)?;
-                            }
-                            for (offset, job) in batch.iter().enumerate() {
-                                h.check(job)?;
-                                let current = if offset == 0 {
-                                    first_desc.clone()
-                                } else {
-                                    h.call(job, "describe", json!({}))?
-                                };
-                                if job.claims != plan::resolve_claims(job, e, &current)? {
-                                    return Err(err("E_PLAN_CHANGED", &job.dir));
-                                }
-                            }
-                            let outcomes = store::commit_batch(batch, &h, l)?;
-                            for w in h.warnings.take() {
-                                if !self.warnings.contains(&w) {
-                                    self.warnings.push(w);
-                                }
-                            }
-                            let mut first_err: Option<Diagnostic> = None;
-                            for (job, res) in batch.iter().zip(outcomes) {
-                                match res {
-                                    Ok(()) => {
-                                        let status = if l
-                                            .live
-                                            .stores
-                                            .get(&job.id)
-                                            .is_some_and(|s| s.pending_activation)
-                                        {
-                                            "pending_activation"
-                                        } else {
-                                            "applied"
-                                        };
-                                        self.results.push(json!({"id": job.id, "status": status}));
-                                        completed.push(PathBuf::from(&job.id));
-                                    }
-                                    Err(diag) => {
-                                        self.results.push(json!({
-                                            "id": job.id,
-                                            "status": "failed",
-                                            "code": diag.0
-                                        }));
-                                        if first_err.is_none() {
-                                            first_err = Some(diag);
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(err_diag) = first_err {
-                                return Err(err_diag);
-                            }
+                            Self::commit_store_batch(
+                                &mut self.warnings,
+                                &mut self.results,
+                                batch,
+                                &h,
+                                ledger,
+                                &first_desc,
+                                completed,
+                            )?;
                             idx = end;
                             continue;
                         }
@@ -719,8 +745,8 @@ impl Plan {
                     return Err(err("E_PLAN_CHANGED", &j.dir));
                 }
                 let result = match &j.task {
-                    Task::Store { .. } => store::commit(j, &h, l),
-                    Task::Effect { .. } => runtime::commit(j, &h, l, groups),
+                    Task::Store { .. } => store::commit(j, &h, ledger),
+                    Task::Effect { .. } => runtime::commit(j, &h, ledger, groups),
                 };
                 for w in h.warnings.take() {
                     if !self.warnings.contains(&w) {
@@ -733,7 +759,7 @@ impl Plan {
                 }
                 result?;
                 if !matches!(j.decision, "ok" | "skipped") {
-                    let status = if l
+                    let status = if ledger
                         .live
                         .stores
                         .get(&j.id)
@@ -741,7 +767,7 @@ impl Plan {
                     {
                         "pending_activation"
                     } else if matches!(
-                        l.live.runtime.get(&j.id),
+                        ledger.live.runtime.get(&j.id),
                         Some(runtime::State::Acknowledged { .. })
                     ) {
                         "acknowledged"

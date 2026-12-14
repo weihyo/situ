@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Command, Context, Duration, Output, Path, PathBuf, Result, Service, V, bail, ensure, fs,
+    receipt, run, status,
+};
 use std::{thread, time::Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +93,7 @@ fn parse_loaded_state(body: &str, expected_path: &str, argv: &[String]) -> Resul
         .filter_map(|l| l.strip_prefix("\tpath = "))
         .collect::<Vec<_>>();
     ensure!(path == [expected_path], "E_SERVICE_ANCHOR");
-    let args = body
+    let loaded_args = body
         .split_once("\n\targuments = {\n")
         .and_then(|(_, v)| v.split_once("\n\t}"))
         .context("E_SERVICE_ANCHOR")?
@@ -100,7 +103,7 @@ fn parse_loaded_state(body: &str, expected_path: &str, argv: &[String]) -> Resul
         .collect::<Result<Vec<_>>>()?;
     let running = body.lines().any(|l| l.trim() == "state = running");
     Ok(LoadedState {
-        argv_matches: args == argv,
+        argv_matches: loaded_args == argv,
         running,
     })
 }
@@ -137,16 +140,16 @@ fn bootstrap(domain: &str, path: &str) -> Result<()> {
     bail!("E_SERVICE_DISPATCH")
 }
 
-pub(super) fn dispatch(s: &Service<'_>, m: &str, r: &V) -> Result<V> {
+pub(super) fn dispatch(service: &Service<'_>, m: &str, r: &V) -> Result<V> {
     let p = &r["params"];
     let ensure_running = p
         .get("ensure_running")
         .and_then(V::as_bool)
         .unwrap_or(false);
-    let (args, log_paths) = anchor(s, p)?;
+    let (args, log_paths) = anchor(service, p)?;
     let domain = format!("gui/{}", rustix::process::getuid().as_raw());
-    let target = format!("{domain}/{}", s.name);
-    let state = loaded(s, &target, &args)?;
+    let target = format!("{domain}/{}", service.name);
+    let state = loaded(service, &target, &args)?;
     let converged = |st: Option<LoadedState>| matches!(st, Some(st) if st.argv_matches && (!ensure_running || st.running));
     let input_changed =
         r["input_changed"].as_bool().unwrap_or(false) && r["last_input_hash"].is_string();
@@ -161,27 +164,27 @@ pub(super) fn dispatch(s: &Service<'_>, m: &str, r: &V) -> Result<V> {
         if state.is_none() {
             return Ok(receipt(true));
         }
-        ensure!(anchor(s, p)?.0 == args, "E_SERVICE_ANCHOR");
-        let path = s.path.to_str().context("E_SERVICE_ANCHOR")?;
+        ensure!(anchor(service, p)?.0 == args, "E_SERVICE_ANCHOR");
+        let path = service.path.to_str().context("E_SERVICE_ANCHOR")?;
         let o = ctl(&["bootout", &domain, path])?;
         ensure!(o.status.success(), "E_SERVICE_DISPATCH");
-        return Ok(receipt(loaded(s, &target, &args)?.is_none()));
+        return Ok(receipt(loaded(service, &target, &args)?.is_none()));
     }
     if converged(state) && !input_changed {
         return Ok(receipt(true));
     }
-    ensure!(anchor(s, p)?.0 == args, "E_SERVICE_ANCHOR");
-    let path = s.path.to_str().context("E_SERVICE_ANCHOR")?;
+    ensure!(anchor(service, p)?.0 == args, "E_SERVICE_ANCHOR");
+    let path = service.path.to_str().context("E_SERVICE_ANCHOR")?;
     if state.is_some() {
         let out = ctl(&["bootout", &domain, path])?;
         ensure!(out.status.success(), "E_SERVICE_DISPATCH");
     }
-    ensure_log_dirs(&s.home, &log_paths)?;
+    ensure_log_dirs(&service.home, &log_paths)?;
     bootstrap(&domain, path)?;
     if ensure_running {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if converged(loaded(s, &target, &args)?) {
+            if converged(loaded(service, &target, &args)?) {
                 return Ok(receipt(true));
             }
             if Instant::now() >= deadline {
@@ -190,23 +193,24 @@ pub(super) fn dispatch(s: &Service<'_>, m: &str, r: &V) -> Result<V> {
             thread::sleep(Duration::from_millis(200));
         }
     }
-    Ok(receipt(converged(loaded(s, &target, &args)?)))
+    Ok(receipt(converged(loaded(service, &target, &args)?)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn installed_plist_must_name_repo_program_and_match_all_arguments() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let home = sandbox.path().canonicalize().unwrap();
+    fn installed_plist_must_name_repo_program_and_match_all_arguments() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let home = sandbox.path().canonicalize()?;
         let repo = home.join("repo");
         let dir = home.join("Library/LaunchAgents");
-        fs::create_dir(&repo).unwrap();
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&repo)?;
+        fs::create_dir_all(&dir)?;
         let program = repo.join("fixture");
-        fs::write(&program, b"fixture").unwrap();
+        fs::write(&program, b"fixture")?;
         let path = dir.join("example.plist");
         let req = json!({"home":home,"repo":repo,"repo_id":"example","params":{"name":"example","path":path,"program_arguments":[program,"--check"]}});
         let mut plist = plist::Dictionary::new();
@@ -214,38 +218,45 @@ mod tests {
         plist.insert(
             "ProgramArguments".into(),
             plist::Value::Array(vec![
-                plist::Value::String(program.to_str().unwrap().into()),
+                plist::Value::String(
+                    program
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("invalid fixture path"))?
+                        .into(),
+                ),
                 plist::Value::String("--check".into()),
             ]),
         );
-        plist::Value::Dictionary(plist.clone())
-            .to_file_xml(&path)
-            .unwrap();
-        let s = Service::from_req(&req).unwrap();
+        plist::Value::Dictionary(plist.clone()).to_file_xml(&path)?;
+        let s = Service::from_req(&req)?;
         assert!(anchor(&s, &req["params"]).is_ok());
         plist.insert(
             "Program".into(),
             plist::Value::String(home.join("foreign").display().to_string()),
         );
-        plist::Value::Dictionary(plist).to_file_xml(&path).unwrap();
+        plist::Value::Dictionary(plist).to_file_xml(&path)?;
         assert_eq!(
-            anchor(&s, &req["params"]).unwrap_err().to_string(),
+            anchor(&s, &req["params"])
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected failure"))?
+                .to_string(),
             "E_SERVICE_ANCHOR"
         );
         let other = dir.join("foreign.plist");
-        fs::rename(&path, &other).unwrap();
-        std::os::unix::fs::symlink(other, &path).unwrap();
+        fs::rename(&path, &other)?;
+        std::os::unix::fs::symlink(other, &path)?;
         assert!(Service::from_req(&req).is_err());
+        Ok(())
     }
 
     #[test]
-    fn installed_plist_can_anchor_external_binary_with_origin_marker() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let home = sandbox.path().canonicalize().unwrap();
+    fn installed_plist_can_anchor_external_binary_with_origin_marker() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let home = sandbox.path().canonicalize()?;
         let repo = home.join("repo");
         let dir = home.join("Library/LaunchAgents");
-        fs::create_dir(&repo).unwrap();
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&repo)?;
+        fs::create_dir_all(&dir)?;
         let path = dir.join("brew.plist");
         let req = json!({"home":home,"repo":repo,"repo_id":"dotfiles","params":{"name":"brew","path":path,"program_arguments":["/usr/bin/true","--flag"]}});
         let mut plist = plist::Dictionary::new();
@@ -257,28 +268,27 @@ mod tests {
                 plist::Value::String("--flag".into()),
             ]),
         );
-        plist::Value::Dictionary(plist.clone())
-            .to_file_xml(&path)
-            .unwrap();
-        let s = Service::from_req(&req).unwrap();
+        plist::Value::Dictionary(plist.clone()).to_file_xml(&path)?;
+        let s = Service::from_req(&req)?;
         assert!(anchor(&s, &req["params"]).is_err());
         plist.insert(
             "X-Situ-Origin".into(),
             plist::Value::String("dotfiles".into()),
         );
-        plist::Value::Dictionary(plist).to_file_xml(&path).unwrap();
+        plist::Value::Dictionary(plist).to_file_xml(&path)?;
         assert!(anchor(&s, &req["params"]).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn parse_loaded_state_tracks_running_status_and_argv() {
+    fn parse_loaded_state_tracks_running_status_and_argv() -> Result<()> {
         let path = "/Users/demo/Library/LaunchAgents/demo.plist";
         let running_body = format!(
             "gui/501/demo = {{\n\tstate = running\n\tpath = {path}\n\targuments = {{\n\t\t/usr/bin/true\n\t\t--watch\n\t}}\n}}"
         );
         let argv = vec!["/usr/bin/true".to_owned(), "--watch".to_owned()];
         assert_eq!(
-            parse_loaded_state(&running_body, path, &argv).unwrap(),
+            parse_loaded_state(&running_body, path, &argv)?,
             LoadedState {
                 argv_matches: true,
                 running: true,
@@ -287,7 +297,7 @@ mod tests {
 
         let waiting_body = running_body.replace("state = running", "state = waiting");
         assert_eq!(
-            parse_loaded_state(&waiting_body, path, &argv).unwrap(),
+            parse_loaded_state(&waiting_body, path, &argv)?,
             LoadedState {
                 argv_matches: true,
                 running: false,
@@ -296,7 +306,7 @@ mod tests {
 
         let stale_argv = vec!["/usr/bin/true".to_owned(), "--old".to_owned()];
         assert_eq!(
-            parse_loaded_state(&running_body, path, &stale_argv).unwrap(),
+            parse_loaded_state(&running_body, path, &stale_argv)?,
             LoadedState {
                 argv_matches: false,
                 running: true,
@@ -305,23 +315,36 @@ mod tests {
 
         assert_eq!(
             parse_loaded_state(&running_body, "/other/demo.plist", &argv)
-                .unwrap_err()
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected failure"))?
                 .to_string(),
             "E_SERVICE_ANCHOR"
         );
+        Ok(())
     }
 
     #[test]
-    fn ensure_log_dirs_creates_only_parents_inside_home() {
-        let sandbox = tempfile::tempdir().unwrap();
-        let root = sandbox.path().canonicalize().unwrap();
+    fn ensure_log_dirs_creates_only_parents_inside_home() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
         let home = root.join("home");
         let outside = root.join("outside");
-        fs::create_dir(&home).unwrap();
+        fs::create_dir(&home)?;
         let inside_log = home.join("Library/Logs/app/agent.log");
         let outside_log = outside.join("nested/agent.log");
-        ensure_log_dirs(&home, &[inside_log.clone(), outside_log.clone()]).unwrap();
-        assert!(inside_log.parent().unwrap().is_dir());
-        assert!(!outside_log.parent().unwrap().exists());
+        ensure_log_dirs(&home, &[inside_log.clone(), outside_log.clone()])?;
+        assert!(
+            inside_log
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("invalid fixture path"))?
+                .is_dir()
+        );
+        assert!(
+            !outside_log
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("invalid fixture path"))?
+                .exists()
+        );
+        Ok(())
     }
 }

@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Atom, BTreeMap, BTreeSet, Command, Deserialize, Env, Kind, Ledger, Path, PathBuf, R, Resource,
+    Root, Row, Value, digest, directory, disk, err, fs, json, metadata, save, shared,
+};
 
 pub(super) fn requested_mode(r: &Resource, p: &Path) -> R<Option<u32>> {
     let mode = r
@@ -63,10 +66,9 @@ pub(super) fn publish_mode(
     }
     #[cfg(not(unix))]
     let _ = mode;
-    match old {
-        Some(m) => situ_pal::PublishMode::Exact(m.permissions()),
-        None => situ_pal::PublishMode::Default,
-    }
+    old.map_or(situ_pal::PublishMode::Default, |m| {
+        situ_pal::PublishMode::Exact(m.permissions())
+    })
 }
 pub(super) fn backup_bytes(
     env: &Env,
@@ -108,8 +110,8 @@ pub(super) fn process_check(rows: &[Row]) -> R<()> {
     let origin = rows
         .iter()
         .find(|r| !r.conflict_processes.is_empty())
-        .map(|r| r.target.as_path())
-        .unwrap_or(Path::new("."));
+        .map_or_else(|| Path::new("."), |r| r.target.as_path());
+
     check_process_names(&names, origin)
 }
 pub(super) fn check_process_names(names: &BTreeSet<String>, origin: &Path) -> R<()> {
@@ -173,7 +175,7 @@ pub(super) fn shared_paths(groups: &shared::Groups) -> R<Vec<PathBuf>> {
     for (p, g) in snapshot.as_object().into_iter().flatten() {
         paths.push(PathBuf::from(p));
         if let Some(lock) = g["lock"].as_str() {
-            paths.push(PathBuf::from(lock))
+            paths.push(PathBuf::from(lock));
         }
     }
     Ok(paths)
@@ -254,58 +256,16 @@ pub(super) fn baselines(
             from,
             preview,
         } => {
-            let src = from
-                .clone()
-                .unwrap_or_else(|| env.state.with_file_name("doter").join("state.json"));
-            if !metadata(&src)?.is_some_and(|m| m.is_file()) {
-                return Err(err("E_DOTER_LEDGER", &src));
-            }
-            let legacy: BTreeMap<PathBuf, BTreeMap<String, Legacy>> =
-                serde_json::from_slice(&disk(fs::read(&src), &src)?)
-                    .map_err(|_| err("E_DOTER_LEDGER", &src))?;
+            let legacy = read_legacy(env, from.as_deref())?;
+
             for (p, records) in legacy {
                 for (key, record) in records {
                     if &record.unit != unit {
                         continue;
                     }
-                    let mapped = rows.iter().find(|r| {
-                        r.target == p
-                            && r.unit == *unit
-                            && key
-                                == match r.kind {
-                                    Kind::File => "file",
-                                    Kind::Link => "link",
-                                }
-                            && !matches!(r.action, "release" | "prune")
-                    });
-                    let convert = || -> Option<(&Row, String)> {
-                        if record.repo != root.repo_id {
-                            return None;
-                        }
-                        let row = mapped?;
-                        let old = record.hash.as_ref()?;
-                        let expected = if row.kind == Kind::File {
-                            let (hash, mode) = old.split_once(':')?;
-                            let correct = match row.mode {
-                                Some(n) => format!("Some({n})"),
-                                None => "None".into(),
-                            };
-                            if mode != correct {
-                                return None;
-                            }
-                            hash
-                        } else {
-                            old
-                        };
-                        if expected.len() != 64
-                            || !expected.bytes().all(|b| b.is_ascii_hexdigit())
-                            || row.base.as_deref().is_some_and(|h| h != expected)
-                        {
-                            return None;
-                        }
-                        Some((row, expected.to_owned()))
-                    };
-                    if let Some((r, base)) = convert() {
+                    if let Some((r, base)) =
+                        legacy_baseline(rows, &p, unit, &key, &record, &root.repo_id)
+                    {
                         changes.push((r, base));
                     } else if record.repo == root.repo_id
                         && let Some(hash) = &record.hash
@@ -366,6 +326,80 @@ pub(super) fn baselines(
         }
         _ => return Err(err("E_COMMAND", &env.repo)),
     };
+    record_baselines(&mut next, changes, &mut imported);
+    let status = if issues.is_empty() { 0 } else { 3 };
+    if status == 0 && !preview && !imported.is_empty() {
+        save(env, &root.repo_id, &next)?;
+        *ledger = next;
+    }
+    Ok((
+        json!({"preview":preview,"mapped":imported,"blocked":issues}),
+        status,
+    ))
+}
+
+fn read_legacy(env: &Env, from: Option<&Path>) -> R<BTreeMap<PathBuf, BTreeMap<String, Legacy>>> {
+    let src = from.map_or_else(
+        || env.state.with_file_name("doter").join("state.json"),
+        Path::to_owned,
+    );
+
+    if !metadata(&src)?.is_some_and(|m| m.is_file()) {
+        return Err(err("E_DOTER_LEDGER", &src));
+    }
+    let legacy: BTreeMap<PathBuf, BTreeMap<String, Legacy>> =
+        serde_json::from_slice(&disk(fs::read(&src), &src)?)
+            .map_err(|_| err("E_DOTER_LEDGER", &src))?;
+    Ok(legacy)
+}
+
+fn legacy_baseline<'a>(
+    rows: &'a [Row],
+    p: &Path,
+    unit: &str,
+    key: &str,
+    record: &Legacy,
+    repo: &str,
+) -> Option<(&'a Row, String)> {
+    let mapped = rows.iter().find(|r| {
+        r.target == p
+            && r.unit == unit
+            && key
+                == match r.kind {
+                    Kind::File => "file",
+                    Kind::Link => "link",
+                }
+            && !matches!(r.action, "release" | "prune")
+    });
+
+    if record.repo != repo {
+        return None;
+    }
+    let row = mapped?;
+    let old = record.hash.as_ref()?;
+    let expected = if row.kind == Kind::File {
+        let (hash, mode) = old.split_once(':')?;
+        let correct = row
+            .mode
+            .map_or_else(|| "None".into(), |n| format!("Some({n})"));
+
+        if mode != correct {
+            return None;
+        }
+        hash
+    } else {
+        old
+    };
+    if expected.len() != 64
+        || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        || row.base.as_deref().is_some_and(|h| h != expected)
+    {
+        return None;
+    }
+    Some((row, expected.to_owned()))
+}
+
+fn record_baselines(next: &mut Ledger, changes: Vec<(&Row, String)>, imported: &mut Vec<Value>) {
     for (r, h) in changes {
         next.files.insert(
             r.target.clone(),
@@ -378,13 +412,4 @@ pub(super) fn baselines(
         );
         imported.push(json!(r.target));
     }
-    let status = if issues.is_empty() { 0 } else { 3 };
-    if status == 0 && !preview && !imported.is_empty() {
-        save(env, &root.repo_id, &next)?;
-        *ledger = next;
-    }
-    Ok((
-        json!({"preview":preview,"mapped":imported,"blocked":issues}),
-        status,
-    ))
 }

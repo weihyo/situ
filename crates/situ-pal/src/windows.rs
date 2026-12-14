@@ -39,6 +39,9 @@ fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     })
 }
 
+/// Locate Windows PowerShell in the system directory without searching PATH.
+/// # Errors
+/// Fails if the system directory is unavailable.
 pub fn system_powershell() -> io::Result<Command> {
     Ok(Command::new(
         known_folders::get_known_folder_path(known_folders::KnownFolder::System)
@@ -82,21 +85,24 @@ fn existing_dacl_descriptor(path: &Path) -> io::Result<LocalBox<SecurityDescript
         .map_err(|_| io::Error::other("E_TARGET_ACL"))
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "Create the file with its security descriptor in one Windows call"
+)]
 fn create_new_with_sd(path: &Path, sd: Option<&SecurityDescriptor>) -> io::Result<File> {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    let attributes_size = u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+        .map_err(|_| io::Error::other("invalid security attributes size"))?;
     let sa = sd.map(|desc| SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: (desc as *const SecurityDescriptor).cast_mut().cast(),
+        nLength: attributes_size,
+        lpSecurityDescriptor: std::ptr::from_ref(desc).cast_mut().cast(),
         bInheritHandle: 0,
     });
-    let sa_ptr = sa
-        .as_ref()
-        .map_or(std::ptr::null(), |s| s as *const SECURITY_ATTRIBUTES);
+    let sa_ptr = sa.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
     // SAFETY: `wide` is NUL-terminated for the call duration, and `sa_ptr` is either null
     // or points to a live `SECURITY_ATTRIBUTES` backed by a live `SecurityDescriptor`.
     let handle = unsafe {
@@ -117,11 +123,15 @@ fn create_new_with_sd(path: &Path, sd: Option<&SecurityDescriptor>) -> io::Resul
     Ok(unsafe { File::from_raw_handle(handle.cast()) })
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn publish_inner(
     path: &Path,
     bytes: &[u8],
     mode: PublishMode,
-    intent: super::Intent,
+    intent: super::Intent<'_>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -134,7 +144,7 @@ pub(super) fn publish_inner(
         }
         PublishMode::Default | PublishMode::Exact(_) => None,
     };
-    let readonly = match &mode {
+    let readonly = match mode {
         PublishMode::Exact(p) => p.readonly(),
         PublishMode::Default | PublishMode::Private => false,
     };
@@ -160,12 +170,15 @@ pub(super) fn publish_inner(
     let mut pending = Some(temp);
     retry(|| {
         intent.recheck(path, original)?;
-        let file = pending.take().unwrap();
-        let r = if !matches!(intent, super::Intent::Create) {
-            file.persist(path)
-        } else {
+        let file = pending
+            .take()
+            .ok_or_else(|| io::Error::other("E_TARGET_WRITE"))?;
+        let r = if matches!(intent, super::Intent::Create) {
             file.persist_noclobber(path)
+        } else {
+            file.persist(path)
         };
+
         r.map_err(|e| {
             pending = Some(e.file);
             e.error
@@ -174,6 +187,8 @@ pub(super) fn publish_inner(
 }
 
 /// Create a directory junction only when the declaration explicitly selected it.
+/// # Errors
+/// Fails if the source is invalid or Windows cannot publish the junction.
 pub fn publish_junction(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
     let parent = target
         .parent()
@@ -194,7 +209,7 @@ pub fn publish_junction(source: &Path, target: &Path, replace: bool) -> io::Resu
             return Err(io::Error::other("E_TARGET_PATH"));
         }
         let mut c = system_powershell()?;
-        c.args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; $null=Microsoft.PowerShell.Management\New-Item -ItemType Junction -Path $env:SITU_LINK -Target $env:SITU_SRC"#]).env("SITU_LINK",dunce::simplified(p)).env("SITU_SRC",dunce::simplified(&src));
+        c.args(["-NoProfile","-NonInteractive","-Command",r"$ErrorActionPreference='Stop'; $null=Microsoft.PowerShell.Management\New-Item -ItemType Junction -Path $env:SITU_LINK -Target $env:SITU_SRC"]).env("SITU_LINK",dunce::simplified(p)).env("SITU_SRC",dunce::simplified(&src));
         if !super::process::run(c, Duration::from_secs(20))?
             .status
             .success()
@@ -219,6 +234,8 @@ pub fn publish_junction(source: &Path, target: &Path, replace: bool) -> io::Resu
 
 /// Explicit Windows batch contract. Reject expansion/redirection characters in the
 /// wrapper path as well as arguments. No shell fallback in native program dispatch.
+/// # Errors
+/// Fails for unsafe arguments or an unavailable command interpreter.
 pub fn cmd_shim(program: &Path, args: &[&str]) -> io::Result<Command> {
     use std::os::windows::process::CommandExt;
     if !program.is_absolute()
@@ -254,6 +271,9 @@ pub fn cmd_shim(program: &Path, args: &[&str]) -> io::Result<Command> {
     Ok(c)
 }
 
+/// Publish a symbolic link at the target path.
+/// # Errors
+/// Fails if the destination is unsafe or link creation fails.
 pub fn publish_link(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::fs::{symlink_dir, symlink_file};
     let parent = target

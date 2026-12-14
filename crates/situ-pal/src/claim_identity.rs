@@ -7,13 +7,21 @@ use std::{
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
 };
-use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FileIdExtdDirectoryInfo, FileIdInfo,
+    GetFileInformationByHandleEx,
+};
 
 #[repr(align(8))]
 struct Buffer([u8; 16384]);
 
 impl Buffer {
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "Query file IDs through a live Windows directory handle"
+    )]
     fn query(&mut self, directory: &File, class: FILE_INFO_BY_HANDLE_CLASS) -> io::Result<()> {
         // SAFETY: the handle is live and the aligned output buffer is writable for the supplied size.
         if unsafe {
@@ -21,7 +29,7 @@ impl Buffer {
                 directory.as_raw_handle(),
                 class,
                 self.0.as_mut_ptr().cast(),
-                self.0.len() as u32,
+                u32::try_from(self.0.len()).map_err(|_| invalid())?,
             )
         } == 0
         {
@@ -42,6 +50,10 @@ fn field<const N: usize>(record: &[u8], offset: usize) -> io::Result<[u8; N]> {
         .ok_or_else(invalid)
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn from_parent(path: &Path) -> io::Result<(u64, u128)> {
     let name: Vec<u8> = path
         .file_name()

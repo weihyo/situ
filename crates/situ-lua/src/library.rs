@@ -12,7 +12,11 @@ use std::{
 };
 
 // Do not expand a recursively shared Lua table into unbounded host memory.
-pub(crate) fn json(lua: &Lua, value: Value) -> mlua::Result<Json> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn json(lua: &Lua, value: Value) -> mlua::Result<Json> {
     fn visit(
         lua: &Lua,
         v: Value,
@@ -66,7 +70,12 @@ pub(crate) fn json(lua: &Lua, value: Value) -> mlua::Result<Json> {
                 }
                 active.remove(&id);
                 if is_array || !arr.is_empty() {
-                    if !obj.is_empty() || arr.keys().copied().ne(1..=arr.len() as i64) {
+                    if !obj.is_empty()
+                        || arr
+                            .keys()
+                            .copied()
+                            .ne(1..=i64::try_from(arr.len()).map_err(mlua::Error::external)?)
+                    {
                         return Err(error("mixed or sparse Lua array"));
                     }
                     Json::Array(arr.into_values().collect())
@@ -79,7 +88,11 @@ pub(crate) fn json(lua: &Lua, value: Value) -> mlua::Result<Json> {
     }
     visit(lua, value, 0, &mut (4 * 1024 * 1024), &mut BTreeSet::new())
 }
-pub(crate) fn base(lua: &Lua, ctx: &Context<'_>) -> mlua::Result<Table> {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn base(lua: &Lua, ctx: &Context<'_>) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     for port in ["effector", "store"] {
         t.set(
@@ -120,66 +133,8 @@ pub(crate) fn base(lua: &Lua, ctx: &Context<'_>) -> mlua::Result<Table> {
         t.set(key, types.get::<Value>(key)?)?;
     }
     t.set("types", types)?;
-    for format in ["json", "toml", "ini"] {
-        let codec = lua.create_table()?;
-        codec.set(
-            "decode",
-            lua.create_function(move |lua, s: String| {
-                let v: Json = match format {
-                    "json" => serde_json::from_str(&s).map_err(error)?,
-                    "toml" => {
-                        serde_json::to_value(toml::from_str::<toml::Value>(&s).map_err(error)?)
-                            .map_err(error)?
-                    }
-                    _ => {
-                        let doc = ini::Ini::load_from_str_noescape(&s).map_err(error)?;
-                        let mut sections = BTreeMap::new();
-                        for (k, p) in &doc {
-                            let mut m = BTreeMap::new();
-                            for (key, v) in p {
-                                if m.insert(key, v).is_some() {
-                                    return Err(error("duplicate INI key"));
-                                }
-                            }
-                            if sections.insert(k.unwrap_or(""), m).is_some() {
-                                return Err(error("duplicate INI section"));
-                            }
-                        }
-                        serde_json::to_value(sections).map_err(error)?
-                    }
-                };
-                lua.to_value(&v)
-            })?,
-        )?;
-        codec.set(
-            "encode",
-            lua.create_function(move |lua, v: Value| {
-                let v = json(lua, v)?;
-                match format {
-                    "json" => serde_json::to_string(&v).map_err(error),
-                    "toml" => toml::to_string(&v).map_err(error),
-                    _ => {
-                        let sections: BTreeMap<String, BTreeMap<String, String>> =
-                            serde_json::from_value(v).map_err(error)?;
-                        let mut doc = ini::Ini::new();
-                        for (section, p) in sections {
-                            for (key, v) in p {
-                                doc.set_to(
-                                    (!section.is_empty()).then_some(section.clone()),
-                                    key,
-                                    v,
-                                );
-                            }
-                        }
-                        let mut out = Vec::new();
-                        doc.write_to(&mut out).map_err(error)?;
-                        String::from_utf8(out).map_err(error)
-                    }
-                }
-            })?,
-        )?;
-        t.set(format, codec)?;
-    }
+    register_codecs(lua, &t)?;
+
     let h = lua.create_table()?;
     h.set(
         "blake3",
@@ -219,31 +174,51 @@ pub(crate) fn base(lua: &Lua, ctx: &Context<'_>) -> mlua::Result<Table> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CommandOptions {
+    /// Working directory override.
     pub cwd: Option<PathBuf>,
+    /// Environment entries requested for the child.
     pub env: BTreeMap<String, String>,
+    /// Text to send to standard input.
     pub stdin: Option<String>,
+    /// Requested timeout in milliseconds.
     pub timeout: Option<u64>,
 }
+/// Resolved invocation passed to the authorized runner.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct CommandRequest {
+    /// Path to the selected executable.
     pub program: PathBuf,
+    /// Arguments excluding the executable.
     pub args: Vec<String>,
+    /// Whether the executable requires a command shim.
     pub shim: bool,
+    /// Effective execution time limit.
     pub timeout: Duration,
+    /// Original invocation options.
     pub options: CommandOptions,
 }
+/// Captured process result.
 #[derive(Debug, Serialize)]
 pub struct CommandOutput {
+    /// Exit code for a normal termination.
     pub code: Option<i32>,
+    /// Terminating signal when available.
     pub signal: Option<i32>,
+    /// Captured standard output.
     pub stdout: String,
+    /// Captured standard error.
     pub stderr: String,
 }
+/// Host interface for authorized command execution.
 pub trait Runner {
+    /// Execute the resolved request.
+    /// # Errors
+    /// Fails if the command cannot be launched or supervised.
     fn run(&self, request: CommandRequest) -> Result<CommandOutput>;
 }
 /// PAL-backed native runner.
+#[derive(Debug)]
 pub struct NativeRunner;
 impl Runner for NativeRunner {
     fn run(&self, r: CommandRequest) -> Result<CommandOutput> {
@@ -286,7 +261,11 @@ impl Runner for NativeRunner {
         })
     }
 }
-pub(crate) fn commands<'s, 'e: 's>(
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn commands<'s, 'e: 's>(
     scope: &'s Scope<'s, 'e>,
     t: &Table,
     ctx: &'e Context<'e>,
@@ -303,7 +282,7 @@ pub(crate) fn commands<'s, 'e: 's>(
             None => CommandOptions::default(),
         };
         let ms = options.timeout.unwrap_or(30000);
-        if !(1..=300000).contains(&ms) {
+        if !(1..=300_000).contains(&ms) {
             return Err(error("timeout outside 1..300000ms"));
         }
         let mut args = argv.into_iter();
@@ -370,5 +349,69 @@ pub(crate) fn commands<'s, 'e: 's>(
             },
         )?,
     )?;
+    Ok(())
+}
+
+fn register_codecs(lua: &Lua, t: &Table) -> mlua::Result<()> {
+    for format in ["json", "toml", "ini"] {
+        let codec = lua.create_table()?;
+        codec.set(
+            "decode",
+            lua.create_function(move |lua, s: String| {
+                let v: Json = match format {
+                    "json" => serde_json::from_str(&s).map_err(error)?,
+                    "toml" => {
+                        serde_json::to_value(toml::from_str::<toml::Value>(&s).map_err(error)?)
+                            .map_err(error)?
+                    }
+                    _ => {
+                        let doc = ini::Ini::load_from_str_noescape(&s).map_err(error)?;
+                        let mut sections = BTreeMap::new();
+                        for (k, p) in &doc {
+                            let mut m = BTreeMap::new();
+                            for (key, v) in p {
+                                if m.insert(key, v).is_some() {
+                                    return Err(error("duplicate INI key"));
+                                }
+                            }
+                            if sections.insert(k.unwrap_or(""), m).is_some() {
+                                return Err(error("duplicate INI section"));
+                            }
+                        }
+                        serde_json::to_value(sections).map_err(error)?
+                    }
+                };
+                lua.to_value(&v)
+            })?,
+        )?;
+        codec.set(
+            "encode",
+            lua.create_function(move |lua, v: Value| {
+                let v = json(lua, v)?;
+                match format {
+                    "json" => serde_json::to_string(&v).map_err(error),
+                    "toml" => toml::to_string(&v).map_err(error),
+                    _ => {
+                        let sections: BTreeMap<String, BTreeMap<String, String>> =
+                            serde_json::from_value(v).map_err(error)?;
+                        let mut doc = ini::Ini::new();
+                        for (section, p) in sections {
+                            for (key, v) in p {
+                                doc.set_to(
+                                    (!section.is_empty()).then_some(section.clone()),
+                                    key,
+                                    v,
+                                );
+                            }
+                        }
+                        let mut out = Vec::new();
+                        doc.write_to(&mut out).map_err(error)?;
+                        String::from_utf8(out).map_err(error)
+                    }
+                }
+            })?,
+        )?;
+        t.set(format, codec)?;
+    }
     Ok(())
 }

@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    Command, Context, Output, PathBuf, Result, Service, V, bail, ensure, fs, receipt, run, status,
+};
 use std::collections::HashMap;
 
 fn supported_unit(name: &str) -> bool {
@@ -8,9 +10,9 @@ fn supported_unit(name: &str) -> bool {
 }
 
 fn anchor(s: &Service<'_>) -> Result<()> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| s.home.join(".config"));
+    let config =
+        std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| s.home.join(".config"), PathBuf::from);
+
     ensure!(
         config.is_absolute()
             && supported_unit(s.name)

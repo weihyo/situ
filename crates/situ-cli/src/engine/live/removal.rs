@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Claim, Deserialize, Env, Host, Job, Ledger, Mode, PathBuf, Policy, R, Root, Serialize, Task,
+    Value, cleanup_intent_digest, err, hash, json, next_id, plan, runtime, save, store,
+};
 /// Retain only public addressing information. Never copy arbitrary plugin params or a store's
 /// value to the ledger just to make a future cleanup possible.
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ impl Meta {
             auth_digest: j.auth_digest.clone(),
             key: match &j.task {
                 Task::Store { key, .. } => Some(key.clone()),
-                _ => None,
+                Task::Effect { .. } => None,
             },
             params: addressable.then_some(Value::Object(params)),
         }
@@ -91,19 +94,19 @@ impl Meta {
                 .clone()
                 .ok_or_else(|| err("E_CLEANUP_METADATA", &self.dir))?,
             dir: self.dir.clone(),
-            task: if let Some(k) = &self.key {
-                Task::Store {
-                    key: k.clone(),
-                    desired: Value::Null,
-                }
-            } else {
-                Task::Effect {
+            task: self.key.as_ref().map_or_else(
+                || Task::Effect {
                     mode: Mode::Probe,
                     policy: Policy::Block,
                     watch: vec![],
                     version: None,
-                }
-            },
+                },
+                |k| Task::Store {
+                    key: k.clone(),
+                    desired: Value::Null,
+                },
+            ),
+
             claims: claims.to_vec(),
             input_hash: String::new(),
             requested_address_digest: None,
@@ -127,41 +130,41 @@ pub(super) struct Remove {
     #[serde(skip)]
     job: Option<Job>,
 }
-fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
-    let desc = h.call(j, "describe", json!({}))?;
-    if plan::resolve_claims(j, h.e, &desc)? != j.claims {
-        return Err(err("E_CLAIM_CHANGED", &j.dir));
+fn read(job: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
+    let desc = h.call(job, "describe", json!({}))?;
+    if plan::resolve_claims(job, h.e, &desc)? != job.claims {
+        return Err(err("E_CLAIM_CHANGED", &job.dir));
     }
-    let op = l.live.cleanup_intents.get(&j.id);
+    let op = l.live.cleanup_intents.get(&job.id);
     let confirmed = op.and_then(|op_id| {
-        let expected = cleanup_intent_digest(&j.id, op_id);
+        let expected = cleanup_intent_digest(&job.id, op_id);
         l.live
             .cleanup_confirmed
-            .get(&j.id)
+            .get(&job.id)
             .filter(|(d, _)| *d == expected)
             .map(|(_, committed)| *committed)
     });
-    match &j.task {
+    match &job.task {
         Task::Store { key, .. } => {
             if desc["capabilities"]["unset"] != true {
-                return Err(err("E_STORE_UNSET", &j.dir));
+                return Err(err("E_STORE_UNSET", &job.dir));
             }
             let s = l
                 .live
                 .stores
-                .get(&j.id)
-                .ok_or_else(|| err("E_UNBASELINED", &j.dir))?;
+                .get(&job.id)
+                .ok_or_else(|| err("E_UNBASELINED", &job.dir))?;
             if s.unresolved() {
-                return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
+                return Err(err("E_STORE_OUTCOME_UNKNOWN", &job.dir));
             }
             let req = json!({"items":[{"key":key,"op_id":op}]});
-            let r = h.call(j, "read_batch", req)?;
-            let it = store::item(&r, key).ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
+            let r = h.call(job, "read_batch", req)?;
+            let it = store::item(&r, key).ok_or_else(|| err("E_PLUGIN_PROTOCOL", &job.dir))?;
             let value = it
                 .get("value")
-                .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
+                .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &job.dir))?;
             if it["activation"] != "active" {
-                return Err(err("E_PENDING_ACTIVATION", &j.dir));
+                return Err(err("E_PENDING_ACTIVATION", &job.dir));
             }
             let ev = json!({"local":(!value.is_null()).then(||hash(value)),"base":s.base,"op_id":op,"confirmed":confirmed});
             if let Some(op) = op {
@@ -170,7 +173,7 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
                         if value.is_null() {
                             return Ok(("release", ev));
                         }
-                        return Err(err("E_LOCAL_DRIFT", &j.dir));
+                        return Err(err("E_LOCAL_DRIFT", &job.dir));
                     }
                     Some(false) => {
                         // Operator confirmed prior cleanup did not commit; allow re-evaluating below.
@@ -182,10 +185,10 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
                                 Some("committed" | "not_committed")
                             )
                         {
-                            return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir));
+                            return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &job.dir));
                         }
                         if it["outcome"] == "committed" && !value.is_null() {
-                            return Err(err("E_LOCAL_DRIFT", &j.dir));
+                            return Err(err("E_LOCAL_DRIFT", &job.dir));
                         }
                     }
                 }
@@ -195,17 +198,17 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
             } else if Some(hash(value)) == s.base {
                 Ok(("prune", ev))
             } else {
-                Err(err("E_LOCAL_DRIFT", &j.dir))
+                Err(err("E_LOCAL_DRIFT", &job.dir))
             }
         }
         Task::Effect { .. } => {
             let s = l
                 .live
                 .runtime
-                .get(&j.id)
-                .ok_or_else(|| err("E_UNBASELINED", &j.dir))?;
+                .get(&job.id)
+                .ok_or_else(|| err("E_UNBASELINED", &job.dir))?;
             if s.attempt().is_some() {
-                return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &j.dir));
+                return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &job.dir));
             }
             if op.is_some() {
                 match confirmed {
@@ -213,12 +216,12 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
                         return Ok(("release", json!({"base":hash(&json!(s)),"confirmed":true})));
                     }
                     Some(false) => {}
-                    None => return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir)),
+                    None => return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &job.dir)),
                 }
             }
-            let resp=h.call(j,"inspect",json!({"cleanup":true,"in_progress":false,"pending_dispatches":[],"receipt":s.receipt()}))?;
+            let resp=h.call(job,"inspect",json!({"cleanup":true,"in_progress":false,"pending_dispatches":[],"receipt":s.receipt()}))?;
             if resp["status"] != "ok" {
-                return Err(err("E_CLEANUP_DRIFT", &j.dir));
+                return Err(err("E_CLEANUP_DRIFT", &job.dir));
             }
             Ok((
                 "cleanup",
@@ -274,7 +277,7 @@ pub(in crate::engine) fn abandon_orphan(
     l.live.prune_meta.remove(id);
     save(e, &r.repo_id, l)
 }
-pub(super) fn prepare(id: &str, claims: &[Claim], e: &Env, r: &Root, l: &Ledger) -> R<Remove> {
+pub(super) fn prepare(id: &str, claims: &[Claim], e: &Env, r: &Root, ledger: &Ledger) -> R<Remove> {
     let mut rem = Remove {
         id: id.into(),
         stage: "files".into(),
@@ -283,7 +286,8 @@ pub(super) fn prepare(id: &str, claims: &[Claim], e: &Env, r: &Root, l: &Ledger)
         evidence: Value::Null,
         job: None,
     };
-    if l.live
+    if ledger
+        .live
         .runtime
         .get(id)
         .and_then(runtime::State::attempt)
@@ -291,30 +295,35 @@ pub(super) fn prepare(id: &str, claims: &[Claim], e: &Env, r: &Root, l: &Ledger)
     {
         return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &e.repo));
     }
-    if l.live.stores.get(id).is_some_and(store::State::unresolved) {
+    if ledger
+        .live
+        .stores
+        .get(id)
+        .is_some_and(store::State::unresolved)
+    {
         return Err(err("E_STORE_OUTCOME_UNKNOWN", &e.repo));
     }
-    if let Some(m) = l.live.prune_meta.get(id) {
+    if let Some(m) = ledger.live.prune_meta.get(id) {
         let j = m.job(id, claims, e)?;
         let h = Host::new(e, r, &j)?;
         h.check(&j)?;
-        (rem.action, rem.evidence) = read(&j, &h, l)?;
-        rem.stage = m.stage.clone();
+        (rem.action, rem.evidence) = read(&j, &h, ledger)?;
+        rem.stage.clone_from(&m.stage);
         rem.job = Some(j);
     }
     Ok(rem)
 }
 impl Remove {
-    pub(super) fn commit(&self, e: &Env, r: &Root, l: &mut Ledger) -> R<()> {
+    pub(super) fn commit(&self, e: &Env, r: &Root, ledger: &mut Ledger) -> R<()> {
         if let Some(j) = &self.job {
             let h = Host::new(e, r, j)?;
             h.check(j)?;
-            let (action, ev) = read(j, &h, l)?;
+            let (action, ev) = read(j, &h, ledger)?;
             if self.action != action || self.evidence != ev {
                 return Err(err("E_PLAN_CHANGED", &j.dir));
             }
             if action != "release" {
-                let id = next_id(l, &j.id)?;
+                let id = next_id(ledger, &j.id)?;
                 let (method, req) = match &j.task {
                     Task::Store { key, .. } => {
                         let before = h.call(j, "read_batch", json!({"items":[{"key":key}]}))?;
@@ -331,11 +340,11 @@ impl Remove {
                     }
                     Task::Effect { .. } => (
                         "cleanup",
-                        json!({"attempt_id":id,"receipt":l.live.runtime.get(&j.id).map(runtime::State::receipt)}),
+                        json!({"attempt_id":id,"receipt":ledger.live.runtime.get(&j.id).map(runtime::State::receipt)}),
                     ),
                 };
-                l.live.cleanup_intents.insert(j.id.clone(), id.clone());
-                h.save(l)?;
+                ledger.live.cleanup_intents.insert(j.id.clone(), id.clone());
+                h.save(ledger)?;
                 let reply = h.call(j, method, req)?;
                 match &j.task {
                     Task::Store { key, .. } => {
@@ -356,21 +365,22 @@ impl Remove {
                 }
             }
         }
-        l.live.cleanup_intents.remove(&self.id);
-        l.live.cleanup_confirmed.remove(&self.id);
-        l.live.prune_meta.remove(&self.id);
-        let removed_store = l.live.stores.remove(&self.id);
+        ledger.live.cleanup_intents.remove(&self.id);
+        ledger.live.cleanup_confirmed.remove(&self.id);
+        ledger.live.prune_meta.remove(&self.id);
+        let removed_store = ledger.live.stores.remove(&self.id);
         if self.action == "abandon"
             && let Some(old) = removed_store
         {
-            l.live
+            ledger
+                .live
                 .retired_store_keys
                 .insert(self.id.clone(), old.base.unwrap_or_default());
         } else {
-            l.live.retired_store_keys.remove(&self.id);
+            ledger.live.retired_store_keys.remove(&self.id);
         }
-        l.live.runtime.remove(&self.id);
-        l.live.plugin_claims.remove(&self.id);
-        save(e, &r.repo_id, l)
+        ledger.live.runtime.remove(&self.id);
+        ledger.live.plugin_claims.remove(&self.id);
+        save(e, &r.repo_id, ledger)
     }
 }

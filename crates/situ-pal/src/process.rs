@@ -5,12 +5,21 @@ use std::{
     time::Duration,
 };
 const LIMIT: usize = 4 * 1024 * 1024;
+/// Run a command with closed standard input and bounded output.
+/// # Errors
+/// Fails if spawning, supervision or capture fails or a limit is exceeded.
 pub fn run(cmd: Command, timeout: Duration) -> io::Result<Output> {
     run_with_input(cmd, timeout, None)
 }
+/// Run a command while streaming input and capturing both output streams.
+/// # Errors
+/// Fails on a process or pipe error or if a limit is exceeded.
 pub fn run_input(cmd: Command, timeout: Duration, input: &[u8]) -> io::Result<Output> {
     run_with_input(cmd, timeout, Some(input))
 }
+/// Supervise a child with optional input and a timeout of at most 300 seconds.
+/// # Errors
+/// Fails on an invalid timeout, process or pipe failure, timeout or excessive output.
 pub fn run_with_input(
     mut cmd: Command,
     timeout: Duration,
@@ -55,9 +64,12 @@ fn platform(mut cmd: Command, timeout: Duration, input: Option<&[u8]>) -> io::Re
         .process_group(0)
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("E_PROCESS_SPAWN: {e}")))?;
-    let pid = Pid::from_raw(child.id() as i32).unwrap();
-    let out = child.stdout.take().unwrap();
-    let err = child.stderr.take().unwrap();
+    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+    let (Some(pid), Some(out), Some(err)) = (pid, child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("E_PROCESS_SPAWN"));
+    };
     let out = thread::spawn(move || read(out));
     let err = thread::spawn(move || read(err));
     let write = child.stdin.take().zip(input).map(|(mut pipe, b)| {
@@ -129,12 +141,7 @@ fn platform(cmd: Command, timeout: Duration, input: Option<&[u8]>) -> io::Result
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         runtime::Builder,
     };
-    if !std::path::Path::new(cmd.get_program())
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
-    {
-        return Err(io::Error::other("E_EXEC_NATIVE_REQUIRED"));
-    }
+
     async fn read(r: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
         let mut b = Vec::new();
         r.take(LIMIT as u64 + 1).read_to_end(&mut b).await?;
@@ -142,6 +149,12 @@ fn platform(cmd: Command, timeout: Duration, input: Option<&[u8]>) -> io::Result
             return Err(io::Error::other("E_PROCESS_OUTPUT_LIMIT"));
         }
         Ok(b)
+    }
+    if !std::path::Path::new(cmd.get_program())
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"))
+    {
+        return Err(io::Error::other("E_EXEC_NATIVE_REQUIRED"));
     }
     std::thread::scope(|s| {
         s.spawn(move || {
@@ -152,8 +165,14 @@ fn platform(cmd: Command, timeout: Duration, input: Option<&[u8]>) -> io::Result
                     .wrap(KillOnDrop)
                     .wrap(JobObject)
                     .spawn()?;
-                let o = child.stdout().take().unwrap();
-                let e = child.stderr().take().unwrap();
+                let o = child
+                    .stdout()
+                    .take()
+                    .ok_or_else(|| io::Error::other("E_PROCESS_SPAWN"))?;
+                let e = child
+                    .stderr()
+                    .take()
+                    .ok_or_else(|| io::Error::other("E_PROCESS_SPAWN"))?;
                 let stdin = child.stdin().take();
                 let exec = child.wait();
                 let write = async {

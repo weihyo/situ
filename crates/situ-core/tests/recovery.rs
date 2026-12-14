@@ -1,3 +1,5 @@
+//! Recovery decisions after interrupted operations.
+#![forbid(unsafe_code)]
 use situ_core::{
     data::{Difference::*, compare},
     runtime::*,

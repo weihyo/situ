@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Live built-ins. The host authorizes the declaration (including command bytes and claims)
 //! before dispatch. Context fields are host-supplied, never copied from untrusted params.
 use anyhow::{Context, Result, bail, ensure};
@@ -59,7 +61,7 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
                 "cwd": text,
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
                 "pending_exit_codes": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
-                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300_000},
                 "synchronous": {"type": "boolean"},
                 "batch": {"type": "boolean"},
                 "claims": {"type": "array", "items": {"type": "object"}}
@@ -67,8 +69,7 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
             vec!["apply", "claims"],
             r["params"]["claims"]
                 .as_array()
-                .map(|a| json!(a))
-                .unwrap_or_else(|| json!([])),
+                .map_or_else(|| json!([]), |a| json!(a)),
         ),
         "macos-defaults" => (
             json!({"domain":text}),
@@ -109,7 +110,7 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
     {
         claims
             .as_array_mut()
-            .unwrap()
+            .context("E_PLUGIN_CLAIMS")?
             .push(json!({"kind":"file","target":store::copy_target(plugin,r,k)?}));
     }
     Ok(json!({
@@ -139,6 +140,9 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
     }))
 }
 
+/// Invoke a built-in plugin using the host-supplied request.
+/// # Errors
+/// Fails for unknown operations, invalid parameters or backend failures.
 pub fn call(plugin: &str, method: &str, request: &V) -> Result<V> {
     if method == "describe" {
         return describe(plugin, request);
@@ -154,24 +158,8 @@ pub fn call(plugin: &str, method: &str, request: &V) -> Result<V> {
     }
 }
 
-fn exec(method: &str, r: &V) -> Result<V> {
-    ensure!(!isolated(r)?, "E_ISOLATED_EXEC");
+fn exec_command(r: &V, arg: &str) -> Result<Command> {
     let p = &r["params"];
-    let ms = match p.get("timeout_ms") {
-        None => 30000,
-        Some(t) => t
-            .as_u64()
-            .filter(|n| (1..=300000).contains(n))
-            .context("E_PROCESS_TIMEOUT_RANGE")?,
-    };
-    let arg = match (method, r["mode"].as_str().unwrap_or("probe")) {
-        ("inspect", "on_input_change") if p.get("precheck").is_none() => return Ok(status("ok")),
-        ("inspect", "on_input_change") => "precheck",
-        ("inspect", "probe") => "check",
-        ("apply", _) => "apply",
-        ("cleanup", _) if p.get("cleanup").is_some() => "cleanup",
-        _ => bail!("E_PLUGIN_METHOD"),
-    };
     let argv = p[arg]
         .as_array()
         .context("E_EXEC_ARGV")?
@@ -245,6 +233,28 @@ fn exec(method: &str, r: &V) -> Result<V> {
             c.env(k, val);
         }
     }
+    Ok(c)
+}
+
+fn exec(method: &str, r: &V) -> Result<V> {
+    ensure!(!isolated(r)?, "E_ISOLATED_EXEC");
+    let p = &r["params"];
+    let ms = match p.get("timeout_ms") {
+        None => 30000,
+        Some(t) => t
+            .as_u64()
+            .filter(|n| (1..=300_000).contains(n))
+            .context("E_PROCESS_TIMEOUT_RANGE")?,
+    };
+    let arg = match (method, r["mode"].as_str().unwrap_or("probe")) {
+        ("inspect", "on_input_change") if p.get("precheck").is_none() => return Ok(status("ok")),
+        ("inspect", "on_input_change") => "precheck",
+        ("inspect", "probe") => "check",
+        ("apply", _) => "apply",
+        ("cleanup", _) if p.get("cleanup").is_some() => "cleanup",
+        _ => bail!("E_PLUGIN_METHOD"),
+    };
+    let c = exec_command(r, arg)?;
     let output = run(c, ms)?;
     if method == "inspect" {
         let pending_codes: Vec<i32> = if let Some(arr) = p.get("pending_exit_codes") {

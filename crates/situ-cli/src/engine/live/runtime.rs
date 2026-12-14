@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BTreeMap, Deserialize, Env, Host, Job, Kind, Ledger, Mode, Path, PathBuf, Policy, R, Row,
+    Serialize, Task, Value, digest, disk, err, fs, hash, json, next_id, shared,
+};
 use situ_core::runtime::{self as sm, Decision, Previous, Target};
 use std::num::NonZeroUsize;
 #[derive(Clone, Serialize, Deserialize)]
@@ -32,9 +35,12 @@ pub(super) enum State {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Attempt {
-    attempt_hash: String,
-    attempt_action_digest: String,
-    attempt_auth_digest: String,
+    #[serde(rename = "attempt_hash")]
+    hash: String,
+    #[serde(rename = "attempt_action_digest")]
+    action_digest: String,
+    #[serde(rename = "attempt_auth_digest")]
+    auth_digest: String,
     dispatches: Vec<Dispatch>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,7 +68,7 @@ impl State {
         };
         Ok(())
     }
-    pub(super) fn attempt(&self) -> Option<&Attempt> {
+    pub(super) const fn attempt(&self) -> Option<&Attempt> {
         match self {
             Self::InProgress(a)
             | Self::Verifying { attempt: a, .. }
@@ -76,8 +82,7 @@ impl State {
             _ => self
                 .attempt()
                 .and_then(|a| a.dispatches.last())
-                .map(|d| d.receipt.clone())
-                .unwrap_or_default(),
+                .map_or_default(|d| d.receipt.clone()),
         }
     }
     fn last(&self) -> Option<&str> {
@@ -167,6 +172,25 @@ fn inputs(
         json!(paths.keys().collect::<Vec<_>>()),
     ))
 }
+fn previous_attempt(state: Option<&State>, resp: &Value) -> Previous {
+    if let Some(State::Confirmed { not_committed, .. }) = state {
+        if *not_committed {
+            Previous::NotCommitted
+        } else {
+            Previous::Settled
+        }
+    } else if matches!(state, Some(State::Verifying { settled: true, .. })) {
+        Previous::Settled
+    } else {
+        match resp["previous_attempt"].as_str() {
+            Some("settled") => Previous::Settled,
+            Some("not_committed") => Previous::NotCommitted,
+            Some("in_flight") => Previous::InFlight,
+            _ => Previous::Unknown,
+        }
+    }
+}
+
 fn view(
     j: &Job,
     h: &Host<'_>,
@@ -178,7 +202,7 @@ fn view(
     let (input, watch) = inputs(j, h.e, rows, projected)?;
     let pending = state.and_then(State::attempt);
     let last = state.and_then(State::last);
-    let req = json!({"watch_resolved":watch,"input_hash":input,"last_input_hash":last,"input_changed":last!=Some(&input),"in_progress":pending.is_some(),"attempt_hash":pending.map(|a|&a.attempt_hash),"pending_dispatches":pending.map(|a|a.dispatches.as_slice()).unwrap_or_default(),"mode":mode});
+    let req = json!({"watch_resolved":watch,"input_hash":input,"last_input_hash":last,"input_changed":last!=Some(&input),"in_progress":pending.is_some(),"attempt_hash":pending.map(|a|&a.hash),"pending_dispatches":pending.map_or_default(|a|a.dispatches.as_slice()),"mode":mode});
     let resp = h.call(j, "inspect", req.clone()).map_err(|x| {
         if pending.is_some() {
             err("E_EFFECT_OUTCOME_UNKNOWN", &j.dir)
@@ -191,7 +215,9 @@ fn view(
             || resp["status"] == "pending" && resp["reason"] == "deferred")
     {
         if !resp["evidence"].is_object()
-            || resp["evidence"].as_object().is_none_or(|e| e.is_empty())
+            || resp["evidence"]
+                .as_object()
+                .is_none_or(serde_json::Map::is_empty)
             || !resp["after"].is_string()
         {
             return Err(err("E_DEFERRED_PRECONDITION", &j.dir));
@@ -212,25 +238,9 @@ fn view(
         _ => return Err(err("E_PLUGIN_PROTOCOL", &j.dir)),
     };
     let decision = if let Some(a) = pending {
-        let prev = if let Some(State::Confirmed { not_committed, .. }) = state {
-            if *not_committed {
-                Previous::NotCommitted
-            } else {
-                Previous::Settled
-            }
-        } else if matches!(state, Some(State::Verifying { settled: true, .. })) {
-            Previous::Settled
-        } else {
-            match resp["previous_attempt"].as_str() {
-                Some("settled") => Previous::Settled,
-                Some("not_committed") => Previous::NotCommitted,
-                Some("in_flight") => Previous::InFlight,
-                _ => Previous::Unknown,
-            }
-        };
-        let matches = a.attempt_hash == input
-            && a.attempt_action_digest == j.action_digest
-            && a.attempt_auth_digest == j.auth_digest;
+        let prev = previous_attempt(state, &resp);
+        let matches =
+            a.hash == input && a.action_digest == j.action_digest && a.auth_digest == j.auth_digest;
         let count = NonZeroUsize::new(a.dispatches.len()).ok_or_else(|| err("E_LEDGER", &j.dir))?;
         let p = match policy {
             Policy::Block => sm::Policy::Block,
@@ -325,8 +335,8 @@ fn complete(j: &Job, ack: bool, receipt: Value) -> State {
         }
     }
 }
-pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Groups) -> R<()> {
-    let state = l.live.runtime.get(&j.id);
+pub(super) fn commit(j: &Job, h: &Host<'_>, ledger: &mut Ledger, groups: &shared::Groups) -> R<()> {
+    let state = ledger.live.runtime.get(&j.id);
     let (decision, _, input, mut req) = view(j, h, state, &[], &observed(j, h, groups)?)?;
     if input != j.input_hash {
         return Err(err("E_PLAN_CHANGED", &j.dir));
@@ -338,29 +348,29 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Gro
         return Ok(());
     }
     if matches!(decision, "record" | "acknowledge") {
-        l.live.runtime.insert(
+        ledger.live.runtime.insert(
             j.id.clone(),
             complete(
                 j,
                 decision == "acknowledge",
-                state.map(State::receipt).unwrap_or_default(),
+                state.map_or_default(State::receipt),
             ),
         );
-        return h.save(l);
+        return h.save(ledger);
     }
     if decision != j.decision && !(decision == "apply" && j.decision == "deferred") {
         return Err(err("E_PLAN_CHANGED", &j.dir));
     }
     if decision == "replan" {
-        l.live.runtime.remove(&j.id);
-        h.save(l)?;
+        ledger.live.runtime.remove(&j.id);
+        h.save(ledger)?;
         return Err(err("E_REPLAN", &j.dir));
     }
     let mut a = match decision {
         "apply" | "retry" => Attempt {
-            attempt_hash: input,
-            attempt_action_digest: j.action_digest.clone(),
-            attempt_auth_digest: j.auth_digest.clone(),
+            hash: input,
+            action_digest: j.action_digest.clone(),
+            auth_digest: j.auth_digest.clone(),
             dispatches: vec![],
         },
         "resend" | "overlap" => state
@@ -372,7 +382,7 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Gro
     };
     if decision != "resend" {
         a.dispatches.push(Dispatch {
-            attempt_id: next_id(l, &j.id)?,
+            attempt_id: next_id(ledger, &j.id)?,
             receipt: Value::Null,
         });
     }
@@ -381,22 +391,23 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Gro
     req["pending_dispatches"] = json!(a.dispatches);
     // A deduplicated retry that obtains no new evidence must retain the old phase.
     if decision != "resend" {
-        l.live
+        ledger
+            .live
             .runtime
             .insert(j.id.clone(), State::InProgress(a.clone()));
-        h.save(l)?;
+        h.save(ledger)?;
     }
     let mut checkpoint = |v: Value| {
         a.dispatches[index].receipt = v;
-        let updated = match l.live.runtime.get(&j.id) {
+        let updated = match ledger.live.runtime.get(&j.id) {
             Some(State::Verifying { settled, .. }) => State::Verifying {
                 attempt: a.clone(),
                 settled: *settled,
             },
             _ => State::InProgress(a.clone()),
         };
-        l.live.runtime.insert(j.id.clone(), updated);
-        h.save(l)
+        ledger.live.runtime.insert(j.id.clone(), updated);
+        h.save(ledger)
     };
     let resp = h
         .call_write(j, "apply", req, &mut checkpoint)
@@ -409,40 +420,45 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Gro
     if task(j).0 == Mode::OnInputChange
         && (decision == "apply" || decision == "retry" || decision == "resend" && settled)
     {
-        l.live
+        ledger
+            .live
             .runtime
             .insert(j.id.clone(), complete(j, true, resp["receipt"].clone()));
-        return h.save(l);
+        return h.save(ledger);
     }
-    l.live.runtime.insert(
+    ledger.live.runtime.insert(
         j.id.clone(),
         State::Verifying {
             attempt: a,
             settled,
         },
     );
-    h.save(l)?;
+    h.save(ledger)?;
+    verify_effect(j, h, ledger, groups)
+}
+
+fn verify_effect(j: &Job, h: &Host<'_>, ledger: &mut Ledger, groups: &shared::Groups) -> R<()> {
     let (d, _, input, _) = view(
         j,
         h,
-        l.live.runtime.get(&j.id),
+        ledger.live.runtime.get(&j.id),
         &[],
         &observed(j, h, groups)?,
     )?;
     if !matches!(d, "record" | "acknowledge") || input != j.input_hash {
         return Err(err("E_EFFECT_NOT_CONVERGED", &j.dir));
     }
-    l.live.runtime.insert(
+    ledger.live.runtime.insert(
         j.id.clone(),
         complete(
             j,
             d == "acknowledge",
-            l.live
+            ledger
+                .live
                 .runtime
                 .get(&j.id)
-                .map(State::receipt)
-                .unwrap_or_default(),
+                .map_or_default(State::receipt),
         ),
     );
-    h.save(l)
+    h.save(ledger)
 }

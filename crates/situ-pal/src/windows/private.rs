@@ -16,6 +16,9 @@ use windows_permissions::{
     wrappers,
 };
 
+/// Check the access control list on a non-following handle.
+/// # Errors
+/// Fails when metadata or access rules cannot be inspected.
 pub fn is_private(path: &Path) -> io::Result<bool> {
     // Pin the entry. Check its type and ACL through the same non-following handle.
     let file = File::options()

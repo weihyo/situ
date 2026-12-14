@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Platform-specific filesystem and process operations for situ"
+readme.workspace = true
 
 [dependencies]
 tempfile.workspace = true
@@ -28,11 +32,5 @@ process-wrap = { version = "9", default-features = false, features = ["tokio1", 
 
 tokio = { version = "1", features = ["rt", "time", "process", "io-util", "macros"] }
 
-[lints.rust]
-unsafe_code = "deny"
-unsafe_op_in_unsafe_fn = "deny"
-unused_lifetimes = "deny"
-
-[lints.clippy]
-dbg_macro = "deny"
-todo = "deny"
+[lints]
+workspace = true

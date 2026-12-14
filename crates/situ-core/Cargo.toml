@@ -6,6 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Platform-independent configuration reconciliation for situ"
+readme.workspace = true
 
 [dependencies]
 anyhow.workspace = true

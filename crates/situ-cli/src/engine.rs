@@ -19,8 +19,11 @@ type R<T> = Result<T, Diagnostic>;
 fn err(code: &'static str, p: &Path) -> Diagnostic {
     Diagnostic(code, p.into(), 3, None)
 }
-fn io_kind_name(kind: io::ErrorKind) -> &'static str {
-    use io::ErrorKind::*;
+const fn io_kind_name(kind: io::ErrorKind) -> &'static str {
+    use io::ErrorKind::{
+        AlreadyExists, Interrupted, InvalidData, InvalidInput, NotFound, OutOfMemory,
+        PermissionDenied, TimedOut, UnexpectedEof, Unsupported, WouldBlock,
+    };
     match kind {
         NotFound => "not_found",
         PermissionDenied => "permission_denied",
@@ -98,7 +101,8 @@ struct Root {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Unit {
-    unit: StrictIdentity,
+    #[serde(rename = "unit")]
+    identity: StrictIdentity,
     #[serde(default)]
     resources: Vec<shared::Declaration>,
     #[serde(default)]
@@ -272,6 +276,10 @@ struct Ledger {
     #[serde(default)]
     shared: BTreeMap<PathBuf, shared::Claims>,
 }
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Isolation, temporary feature selection and conflict preferences are separate inputs"
+)]
 struct Env {
     isolated: bool,
     repo: PathBuf,
@@ -419,6 +427,10 @@ fn save(env: &Env, id: &str, ledger: &Ledger) -> R<()> {
     )
 }
 #[derive(Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "File backup, sensitivity, link and pull policies are independent plan attributes"
+)]
 struct Row {
     resource: Option<usize>,
     materialize: Option<PathBuf>,
@@ -532,12 +544,12 @@ fn render(source: &[u8], local: Option<&[u8]>, eol: Eol, p: &Path) -> R<Vec<u8>>
         .replace("\r\n", "\n");
     let mut bytes = Vec::new();
     if local.starts_with(bom) || source.starts_with(bom) {
-        bytes.extend(bom)
+        bytes.extend(bom);
     }
     if crlf {
-        bytes.extend(text.replace('\n', "\r\n").bytes())
+        bytes.extend(text.replace('\n', "\r\n").bytes());
     } else {
-        bytes.extend(text.bytes())
+        bytes.extend(text.bytes());
     }
     Ok(bytes)
 }
@@ -560,6 +572,10 @@ struct CompileIssue {
     unit: String,
     resource: Option<usize>,
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Compile each unit under one ledger snapshot before merging ownership and removal decisions"
+)]
 fn compile_files(
     env: &Env,
     root: &Root,
@@ -593,10 +609,10 @@ fn compile_files(
                 let dir = env.repo.join(dir);
                 let manifest_path = dir.join("unit.toml");
                 let unit: Unit = manifest(&env.repo, &manifest_path)?;
-                if &unit.unit.name != name {
+                if &unit.identity.name != name {
                     return Err(err("E_UNIT_NAME", &manifest_path));
                 }
-                if !unit.unit.when.enabled(root, ledger, &manifest_path)? {
+                if !unit.identity.when.enabled(root, ledger, &manifest_path)? {
                     return Ok((rows, groups, Some(name.clone())));
                 }
                 for (index, declaration) in unit.resources.into_iter().enumerate() {
@@ -719,8 +735,8 @@ fn compile_files(
                             {
                                 "ok"
                             }
-                            Difference::Equal { repair_base: false } => "record",
-                            Difference::Equal { repair_base: true } => "record",
+
+                            Difference::Equal { .. } => "record",
                             Difference::RepoUpdate | Difference::Create => "publish",
                             Difference::Conflict => "E_CONFLICT",
                             Difference::Unbaselined => "E_UNBASELINED",
@@ -770,7 +786,7 @@ fn compile_files(
                             sensitive: r.sensitive,
                             materialize,
                             junction: r.windows_dir_link.is_some(),
-                            conflict_processes: unit.unit.conflict_processes.clone(),
+                            conflict_processes: unit.identity.conflict_processes.clone(),
                             source,
                             target: p,
                             kind: r.kind,
@@ -906,7 +922,15 @@ fn compile_files(
     Ok((rows, groups, issues))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) use diagnostics::{clear_reads, parse_manifest, report};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn schema(kind: ManifestKind) -> Value {
     match kind {
         ManifestKind::Protocol => situ_protocol::schema(),
@@ -914,8 +938,12 @@ pub(super) fn schema(kind: ManifestKind) -> Value {
         ManifestKind::Root => json!(schemars::schema_for!(Root)),
     }
 }
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
-    diagnostics::clear_reads();
+    clear_reads();
     let repo = disk(repo.canonicalize(), repo)?;
     let path = repo.join("situ.toml");
     let root: Root = manifest(&repo, &path)?;
@@ -948,10 +976,11 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
         match manifest::<Unit>(&repo, &path) {
             Err(Diagnostic(code, file, _, _)) => issues.push(json!({"code":code,"file":file})),
             Ok(unit) => {
-                if unit.unit.name != *name {
+                if unit.identity.name != *name {
                     issues.push(json!({"code":"E_UNIT_NAME","file":path}));
                 }
-                if let Err(Diagnostic(code, _, _, _)) = unit.unit.when.validate_static(&root, &path)
+                if let Err(Diagnostic(code, _, _, _)) =
+                    unit.identity.when.validate_static(&root, &path)
                 {
                     issues.push(json!({"code":code,"file":path}));
                 }
@@ -976,78 +1005,15 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
                             }
                         }
                         shared::Declaration::Whole(r) => {
-                            if [&r.source, &r.source_glob, &r.content, &r.template]
-                                .iter()
-                                .filter(|s| s.is_some())
-                                .count()
-                                != 1
-                                || r.target.is_some() == r.target_dir.is_some()
-                                || (r.kind == Kind::Link
-                                    && (r.content.is_some()
-                                        || r.template.is_some()
-                                        || r.mode.is_some()
-                                        || r.private
-                                        || r.backup))
-                                || (r.source.is_some() && r.target.is_none())
-                            {
-                                push_err("E_RESOURCE_SOURCE");
-                                continue;
-                            }
-                            if let Err(Diagnostic(code, _, _, _)) =
-                                r.when.validate_static(&root, &path)
-                            {
-                                push_err(code);
-                            }
-                            if let Some(dir_str) = &r.direction
-                                && (!matches!(dir_str.as_str(), "one_way" | "two_way")
-                                    || (r.kind == Kind::Link && dir_str == "two_way"))
-                            {
-                                push_err("E_DIRECTION");
-                            }
-                            if let Err(Diagnostic(code, _, _, _)) =
-                                control::requested_mode(r, &path)
-                            {
-                                push_err(code);
-                            }
-                            if let Some(w) = &r.windows_dir_link
-                                && (r.kind != Kind::Link || w != "junction")
-                            {
-                                push_err("E_LINK_POLICY");
-                            }
-                            if let Some(t) = r.target.as_ref().or(r.target_dir.as_ref()) {
-                                if let Err(Diagnostic(code, _, _, _)) = t.validate_static(&path) {
-                                    push_err(code);
-                                } else if r.when.os.is_empty()
-                                    && r.when.arch.is_empty()
-                                    && r.when.feature.is_none()
-                                    && r.when.features.is_empty()
-                                    && r.when.not_feature.is_none()
-                                    && unit.unit.when.os.is_empty()
-                                    && unit.unit.when.arch.is_empty()
-                                    && unit.unit.when.feature.is_none()
-                                    && unit.unit.when.features.is_empty()
-                                    && unit.unit.when.not_feature.is_none()
-                                    && let Some(lit) = t.static_literal()
-                                    && !seen_targets.insert(lit.to_owned())
-                                {
-                                    push_err("E_OWNER_CONFLICT");
-                                }
-                            }
-                            if let Some(src) = r.source.as_ref().or(r.template.as_ref())
-                                && !src.contains("${")
-                            {
-                                let raw = unit_dir.join(src);
-                                match raw.canonicalize() {
-                                    Ok(real) if !real.starts_with(&repo) => {
-                                        push_err("E_SOURCE_ESCAPE")
-                                    }
-                                    Ok(real) if r.kind == Kind::File && !real.is_file() => {
-                                        push_err("E_SOURCE_TYPE")
-                                    }
-                                    Ok(_) => {}
-                                    Err(_) => push_err("E_SOURCE_TYPE"),
-                                }
-                            }
+                            validate_whole(
+                                r,
+                                &unit.identity.when,
+                                &root,
+                                &repo,
+                                &unit_dir,
+                                &mut seen_targets,
+                                push_err,
+                            );
                         }
                     }
                 }
@@ -1071,12 +1037,20 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
     ))
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
 pub(super) fn run(cli: &Cli, cmd: &Command) -> R<(Value, u8)> {
     run_inner(cli, cmd, false)
 }
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep the writer and shared locks in scope through planning, dispatch and final reporting"
+)]
 fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     if !already_locked {
-        diagnostics::clear_reads();
+        clear_reads();
     }
     let mut env = Env::load(cli)?;
     let write = matches!(
@@ -1120,7 +1094,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     let mut others = ledgers(&env)?;
     let mut ledger = others.remove(&root.repo_id).unwrap_or_else(|| Ledger {
         schema_version: 1,
-        live: Default::default(),
+        live: live::LedgerState::default(),
         enabled_features: BTreeSet::new(),
         active_profile: None,
         writer_worktree: env.repo.clone(),
@@ -1245,7 +1219,13 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         }
         Command::SwitchWriter { .. } => return Err(err("E_COMMAND", &path)),
         Command::MigrateDoter { unit, .. } => std::slice::from_ref(unit),
-        Command::Adopt { units, .. } => units,
+        Command::Adopt { units, .. }
+        | Command::Sync { units, .. }
+        | Command::Plan { units, .. }
+        | Command::Status { units }
+        | Command::Apply { units, .. }
+        | Command::Pull { units, .. }
+        | Command::PullDiff { units, .. } => units,
         Command::Feature { .. } | Command::Describe { features: true, .. } => {
             if let Command::Feature { operation } = cmd {
                 use super::FeatureOp;
@@ -1274,12 +1254,6 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                 0,
             ));
         }
-        Command::Sync { units, .. }
-        | Command::Plan { units, .. }
-        | Command::Status { units }
-        | Command::Apply { units, .. }
-        | Command::Pull { units, .. }
-        | Command::PullDiff { units, .. } => units,
         Command::Schema { .. }
         | Command::Skill
         | Command::Validate
@@ -1371,7 +1345,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                 let path = env.repo.join(dir).join("unit.toml");
                 let unit: Unit = manifest(&env.repo, &path)?;
                 control::check_process_names(
-                    &unit.unit.conflict_processes.into_iter().collect(),
+                    &unit.identity.conflict_processes.into_iter().collect(),
                     &path,
                 )?;
             }
@@ -1475,7 +1449,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         return match result {
             Ok((applied, code)) => Ok((
                 json!({"plan_digest":sync_plan,"pull":pulled,"apply":applied}),
-                if code == 0 { 0 } else { 1 },
+                u8::from(code != 0),
             )),
             Err(Diagnostic(code, file, _, io_kind)) => {
                 let mut out =
@@ -1538,12 +1512,15 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         live.reserve(&mut ledger);
         groups.reserve(&mut ledger);
         for r in &rows {
-            ledger.files.entry(r.target.clone()).or_insert(Atom {
-                unit: r.unit.clone(),
-                kind: r.kind,
-                on_remove: r.on_remove,
-                base: None,
-            });
+            ledger
+                .files
+                .entry(r.target.clone())
+                .or_insert_with(|| Atom {
+                    unit: r.unit.clone(),
+                    kind: r.kind,
+                    on_remove: r.on_remove,
+                    base: None,
+                });
         }
         save(&env, &root.repo_id, &ledger)?;
     }
@@ -1551,7 +1528,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     let mut backups = vec![];
     let mut backup_run = None;
     if cli.json_events {
-        super::event("applying", json!({"stage":"files"}));
+        super::event("applying", &json!({"stage":"files"})).map_err(|_| err("E_OUTPUT", &path))?;
     }
     let mut failed_unit = None;
     let outcome = (|| -> R<()> {
@@ -1669,7 +1646,8 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             completed.push(r.target.clone());
         }
         if cli.json_events {
-            super::event("verifying", json!({"completed":completed}));
+            super::event("verifying", &json!({"completed":completed}))
+                .map_err(|_| err("E_OUTPUT", &path))?;
         }
         failed_unit = None;
         groups.commit(
@@ -1692,19 +1670,17 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         .as_deref()
         .or_else(|| outcome.as_ref().err().map(|e| e.1.as_path()));
     let terminal = |s: &str, p: &Path| {
-        if !completed.iter().any(|c| c == p) {
-            if failed == Some(p) {
-                "failed"
-            } else {
-                "not_run"
-            }
-        } else {
+        if completed.iter().any(|c| c == p) {
             match s {
                 "publish" => "applied",
                 "prune" => "pruned",
                 "release" | "forget" => "released",
                 _ => "recorded",
             }
+        } else if failed == Some(p) {
+            "failed"
+        } else {
+            "not_run"
         }
     };
     for r in &rows {
@@ -1737,4 +1713,84 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         return Ok((out, 1));
     }
     Ok((out, 0))
+}
+
+fn validate_whole(
+    r: &Resource,
+    condition: &Condition,
+    root: &Root,
+    repo: &Path,
+    unit_dir: &Path,
+    seen_targets: &mut BTreeSet<String>,
+    mut push_err: impl FnMut(&'static str),
+) {
+    let path = unit_dir.join("unit.toml");
+    if [&r.source, &r.source_glob, &r.content, &r.template]
+        .iter()
+        .filter(|s| s.is_some())
+        .count()
+        != 1
+        || r.target.is_some() == r.target_dir.is_some()
+        || (r.kind == Kind::Link
+            && (r.content.is_some()
+                || r.template.is_some()
+                || r.mode.is_some()
+                || r.private
+                || r.backup))
+        || (r.source.is_some() && r.target.is_none())
+    {
+        push_err("E_RESOURCE_SOURCE");
+        return;
+    }
+    if let Err(Diagnostic(code, _, _, _)) = r.when.validate_static(root, &path) {
+        push_err(code);
+    }
+    if let Some(dir_str) = &r.direction
+        && (!matches!(dir_str.as_str(), "one_way" | "two_way")
+            || (r.kind == Kind::Link && dir_str == "two_way"))
+    {
+        push_err("E_DIRECTION");
+    }
+    if let Err(Diagnostic(code, _, _, _)) = control::requested_mode(r, &path) {
+        push_err(code);
+    }
+    if let Some(w) = &r.windows_dir_link
+        && (r.kind != Kind::Link || w != "junction")
+    {
+        push_err("E_LINK_POLICY");
+    }
+    if let Some(t) = r.target.as_ref().or(r.target_dir.as_ref()) {
+        if let Err(Diagnostic(code, _, _, _)) = t.validate_static(&path) {
+            push_err(code);
+        } else if r.when.os.is_empty()
+            && r.when.arch.is_empty()
+            && r.when.feature.is_none()
+            && r.when.features.is_empty()
+            && r.when.not_feature.is_none()
+            && condition.os.is_empty()
+            && condition.arch.is_empty()
+            && condition.feature.is_none()
+            && condition.features.is_empty()
+            && condition.not_feature.is_none()
+            && let Some(lit) = t.static_literal()
+            && !seen_targets.insert(lit.to_owned())
+        {
+            push_err("E_OWNER_CONFLICT");
+        }
+    }
+    if let Some(src) = r.source.as_ref().or(r.template.as_ref())
+        && !src.contains("${")
+    {
+        let raw = unit_dir.join(src);
+        match raw.canonicalize() {
+            Ok(real) if !real.starts_with(repo) => {
+                push_err("E_SOURCE_ESCAPE");
+            }
+            Ok(real) if r.kind == Kind::File && !real.is_file() => {
+                push_err("E_SOURCE_TYPE");
+            }
+            Ok(_) => {}
+            Err(_) => push_err("E_SOURCE_TYPE"),
+        }
+    }
 }

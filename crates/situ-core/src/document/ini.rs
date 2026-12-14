@@ -48,7 +48,7 @@ fn parse(src: &str) -> Result<(Vec<SectionSpan>, Vec<Entry>)> {
                 seen_sections.insert(name.to_owned()),
                 "duplicate INI section"
             );
-            current_section = name.to_owned();
+            name.clone_into(&mut current_section);
             sections.push(SectionSpan {
                 name: current_section.clone(),
                 header_end: line_end,
@@ -201,12 +201,11 @@ mod tests {
     use crate::document::{Format, Selector, edit as doc_edit};
 
     #[test]
-    fn preserves_comments_indentation_and_siblings() {
+    fn preserves_comments_indentation_and_siblings() -> Result<()> {
         let src = "# top comment\n[user]\n\tname = Alice\n\t; keep comment\n\temail = alice@example.com\n";
         let sel = Selector::Field(vec!["user".into(), "name".into()]);
         let desired = Some(Value::String("Bob".into()));
-        let (old, updated, exists) =
-            doc_edit(Format::Ini, src, &sel, Some(&desired), None, false).unwrap();
+        let (old, updated, exists) = doc_edit(Format::Ini, src, &sel, Some(&desired), None, false)?;
         assert!(exists);
         assert_eq!(old, Some(Value::String("Alice".into())));
         assert_eq!(
@@ -216,15 +215,14 @@ mod tests {
 
         let add = Selector::Field(vec!["core".into(), "editor".into()]);
         let val = Some(Value::String("nvim".into()));
-        let (_, appended, exists) =
-            doc_edit(Format::Ini, &updated, &add, Some(&val), None, false).unwrap();
+        let (_, appended, exists) = doc_edit(Format::Ini, &updated, &add, Some(&val), None, false)?;
         assert!(!exists);
         assert!(appended.contains("[core]\neditor = nvim\n"));
 
-        let (_, removed, _) =
-            doc_edit(Format::Ini, &appended, &sel, Some(&None), None, false).unwrap();
+        let (_, removed, _) = doc_edit(Format::Ini, &appended, &sel, Some(&None), None, false)?;
         assert!(!removed.contains("name = Bob"));
         assert!(removed.contains("; keep comment"));
         assert!(removed.contains("email = alice@example.com"));
+        Ok(())
     }
 }

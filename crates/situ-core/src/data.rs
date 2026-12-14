@@ -1,16 +1,26 @@
+/// Relationship between a declaration, its baseline and the local value.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Difference {
-    Equal { repair_base: bool },
+    /// Repository and local values agree.
+    Equal {
+        /// Whether the recorded baseline needs to be refreshed.
+        repair_base: bool,
+    },
+    /// No local value or baseline exists.
     Create,
+    /// Only the declaration changed.
     RepoUpdate,
+    /// Only the local value changed.
     LocalDrift,
+    /// Both sides diverged from the baseline.
     Conflict,
+    /// A different local value predates management.
     Unbaselined,
 }
 
 /// Classifies a declared atom. An explicit null value is not an absent atom.
 pub fn compare<T: Eq>(repo: &T, base: Option<&T>, local: Option<&T>) -> Difference {
-    use Difference::*;
+    use Difference::{Conflict, Create, Equal, LocalDrift, RepoUpdate, Unbaselined};
     if Some(repo) == local {
         return Equal {
             repair_base: base != local,
@@ -25,11 +35,16 @@ pub fn compare<T: Eq>(repo: &T, base: Option<&T>, local: Option<&T>) -> Differen
     }
 }
 
+/// Action for an atom removed from its declaration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removal {
+    /// Retain ownership outside the active scope.
     Freeze,
+    /// Relinquish ownership without deleting content.
     Release,
+    /// Prune unchanged content.
     Delete,
+    /// Refuse to delete locally modified content.
     BlockDrift,
 }
 

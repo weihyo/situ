@@ -1,5 +1,5 @@
-use super::*;
-const TASK: &str = r#"$ErrorActionPreference='Stop'
+use super::{Context, Result, Service, V, ensure, fs, receipt, run, status};
+const TASK: &str = r"$ErrorActionPreference='Stop'
 $svc=New-Object -ComObject 'Schedule.Service';$svc.Connect()
 $parent='\situ\'+$env:SITU_ORIGIN;$uri=$parent+'\'+$env:SITU_NAME
 $desired=$svc.NewTask(0);$desired.XmlText=$env:SITU_XML
@@ -26,7 +26,7 @@ if(!$dir){
   $dir=$root.CreateFolder($env:SITU_ORIGIN)
 }
 $flags=if($task){4}else{2};$null=$dir.RegisterTaskDefinition($env:SITU_NAME,$desired,$flags,$sid.Value,$null,3,$null)
-"#;
+";
 pub(super) fn dispatch(s: &Service<'_>, m: &str) -> Result<V> {
     ensure!(s.path.starts_with(&s.repo), "E_SERVICE_ANCHOR");
     let xml = fs::read_to_string(&s.path)?;

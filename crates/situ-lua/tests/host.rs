@@ -1,3 +1,6 @@
+//! Lua authorization and resource boundaries.
+#![forbid(unsafe_code)]
+use anyhow::Context as _;
 use anyhow::Result;
 use serde_json::{Value, json};
 use situ_lua::{Claim, ClaimKind, Context, Method, RuntimePath};
@@ -10,7 +13,7 @@ fn load(repo: &Path) -> Result<RuntimePath> {
         Some(&tree_digest(&repo.join("lua"))?),
         &Cache::new(&repo.join("unused")),
         &Lockfile::default(),
-        &Default::default(),
+        &std::collections::BTreeSet::default(),
     )
 }
 #[test]
@@ -48,7 +51,7 @@ fn snapshot_scope_phase_and_durable_checkpoint() -> Result<()> {
             Some(&digest),
             &Cache::new(repo),
             &Lockfile::default(),
-            &Default::default()
+            &std::collections::BTreeSet::default()
         )
         .is_err()
     );
@@ -146,7 +149,8 @@ fn isolated_probe_does_not_dispatch_even_with_an_authorized_runner() -> Result<(
     };
     let err = load(repo)?
         .call("tool", Method::Inspect, &Value::Null, &ctx, None)
-        .unwrap_err();
+        .err()
+        .context("expected failure")?;
     assert!(err.to_string().contains("E_ISOLATED_EXEC"));
     Ok(())
 }
@@ -293,7 +297,8 @@ fn pcall_catches_codec_errors_but_never_bypasses_instruction_limit() -> Result<(
     assert_eq!(res["status"], "ok");
     let err = host
         .call("safe.infinite", Method::Inspect, &Value::Null, &ctx, None)
-        .unwrap_err();
+        .err()
+        .context("expected failure")?;
     assert!(err.to_string().contains("Lua instruction limit"), "{err}");
     Ok(())
 }
@@ -386,7 +391,8 @@ fn with_lock_enforces_claims_contention_and_releases_on_error() -> Result<()> {
             &ctx,
             None,
         )
-        .unwrap_err();
+        .err()
+        .context("expected failure")?;
     assert!(busy.to_string().contains("E_SHARED_LOCK_BUSY"), "{busy}");
     drop(external);
 
@@ -399,7 +405,8 @@ fn with_lock_enforces_claims_contention_and_releases_on_error() -> Result<()> {
             &ctx,
             None,
         )
-        .unwrap_err();
+        .err()
+        .context("expected failure")?;
     assert!(
         denied.to_string().contains("write outside granted claims"),
         "{denied}"

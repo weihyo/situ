@@ -1,5 +1,9 @@
 //! Repository write-back. The caller owns the state lock across both halves of sync.
-use super::*;
+use super::{
+    Atom, BTreeMap, BTreeSet, Diagnostic, Env, Eol, Kind, Ledger, Path, PathBuf, R, Root, Row,
+    Value, control, current, digest, disk, err, fs, io, json, manifest, metadata, preflight,
+    render, save, shared,
+};
 
 /// Resolve the nearest worktree marker (including a linked worktree's gitfile).
 fn gitdir(repo: &Path) -> R<Option<PathBuf>> {
@@ -9,7 +13,7 @@ fn gitdir(repo: &Path) -> R<Option<PathBuf>> {
             continue;
         };
         let dir = if meta.is_dir() {
-            entry.clone()
+            entry
         } else if meta.is_file() {
             let text = disk(fs::read_to_string(&entry), &entry)?;
             let pointer = text
@@ -364,20 +368,12 @@ fn whole_plan<'a>(
     Ok((jobs, inputs))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run(
+fn guard_manifests(
     env: &Env,
     root: &Root,
-    ledger: &mut Ledger,
-    others: &BTreeMap<String, Ledger>,
     selection: &[String],
-    rows: &[Row],
-    groups: &shared::Groups,
     write: bool,
-    only: bool,
-    expect: Option<&str>,
-    include_diffs: bool,
-) -> R<(Value, u8)> {
+) -> R<BTreeMap<PathBuf, Vec<u8>>> {
     // Snapshot before any plan builder reads a manifest. Compare the complete set
     // before the first publication, not just when each individual file is visited.
     let mut manifest_guards = BTreeMap::new();
@@ -395,25 +391,30 @@ pub(super) fn run(
             manifest_guards.insert(path.clone(), disk(fs::read(&path), &path)?);
         }
     }
+    Ok(manifest_guards)
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn run(
+    env: &Env,
+    root: &Root,
+    ledger: &mut Ledger,
+    others: &BTreeMap<String, Ledger>,
+    selection: &[String],
+    rows: &[Row],
+    groups: &shared::Groups,
+    write: bool,
+    only: bool,
+    expect: Option<&str>,
+    include_diffs: bool,
+) -> R<(Value, u8)> {
+    let mut manifest_guards = guard_manifests(env, root, selection, write)?;
     let shared = groups.pull_plan(env, root, ledger, selection, only)?;
     let mut atoms = shared.atoms.clone();
     let mut blocked = shared.blocked.clone();
     let (whole, mut inputs) = whole_plan(env, root, rows, only, &mut atoms, &mut blocked)?;
-    for path in shared
-        .atoms
-        .iter()
-        .filter(|a| a["action"] == "pull")
-        .filter_map(|a| a["manifest"].as_str())
-        .collect::<BTreeSet<_>>()
-    {
-        let inventory = match &mut inputs {
-            Some(i) => i,
-            slot @ None => slot.insert(Inputs::load(env, root)?),
-        };
-        let path = Path::new(path);
-        git_idle(path.parent().unwrap_or(&env.repo))?;
-        inventory.check_manifest_output(path)?;
-    }
+    check_pull_manifests(env, root, &shared.atoms, &mut inputs)?;
+
     let plan = digest(
         json!([
             "pull",
@@ -498,4 +499,27 @@ pub(super) fn run(
         return Ok((out, if done.is_empty() { status } else { 1 }));
     }
     Ok((json!({"plan_digest":plan,"completed":done}), 0))
+}
+
+fn check_pull_manifests(
+    env: &Env,
+    root: &Root,
+    atoms: &[Value],
+    inputs: &mut Option<Inputs>,
+) -> R<()> {
+    let manifests = atoms
+        .iter()
+        .filter(|a| a["action"] == "pull")
+        .filter_map(|a| a["manifest"].as_str())
+        .collect::<BTreeSet<_>>();
+    for path in manifests {
+        let inventory = match &mut *inputs {
+            Some(i) => i,
+            slot @ None => slot.insert(Inputs::load(env, root)?),
+        };
+        let path = Path::new(path);
+        git_idle(path.parent().unwrap_or(&env.repo))?;
+        inventory.check_manifest_output(path)?;
+    }
+    Ok(())
 }

@@ -1,11 +1,17 @@
-use super::*;
+use super::{Context, ErrorKind, Result, V, bail, ensure, field, json, key_field};
 use std::{borrow::Cow, io};
-use winreg::{RegKey, RegValue, enums::*};
+use winreg::{
+    RegKey, RegValue,
+    enums::{
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_EXPAND_SZ,
+        REG_MULTI_SZ, REG_QWORD, REG_SZ,
+    },
+};
 
 fn missing<T>(r: io::Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -18,7 +24,7 @@ fn units(b: &[u8]) -> Result<Vec<u16>> {
         .map(u16::from_le_bytes)
         .collect())
 }
-fn decode(v: RegValue) -> Result<V> {
+fn decode(v: &RegValue<'_>) -> Result<V> {
     let b = v.bytes.as_ref();
     let (t, x) = match v.vtype {
         REG_DWORD => ("reg_dword", json!(u32::from_le_bytes(b.try_into()?))),
@@ -117,6 +123,7 @@ fn read_value(subkey: Option<&RegKey>, key: &str) -> Result<V> {
         return Ok(V::Null);
     };
     missing(k.get_raw_value(key))?
+        .as_ref()
         .map(decode)
         .transpose()
         .map(|v| v.unwrap_or(V::Null))
@@ -141,16 +148,16 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
             replies.push(json!({"key": k, "op_id": id, "outcome": "not_committed"}));
             continue;
         }
-        let current = match missing(root.open_subkey_with_flags(sub, KEY_QUERY_VALUE))
+        let Ok(current) = missing(root.open_subkey_with_flags(sub, KEY_QUERY_VALUE))
             .and_then(|h| read_value(h.as_ref(), k))
-        {
-            Ok(v) => v,
-            Err(_) => {
-                replies.push(json!({"key": k, "op_id": id, "outcome": "not_committed", "code": "E_STORE_READ"}));
-                stop = true;
-                continue;
-            }
+        else {
+            replies.push(
+                json!({"key": k, "op_id": id, "outcome": "not_committed", "code": "E_STORE_READ"}),
+            );
+            stop = true;
+            continue;
         };
+
         if current != item["expected"] {
             replies.push(
                 json!({"key": k, "op_id": id, "outcome": "not_committed", "activation": "active"}),

@@ -1,8 +1,19 @@
+//! Package cache pinning and cleanup.
+#![forbid(unsafe_code)]
 use anyhow::Result;
 use situ_pack::{Cache, Lockfile, Spec};
 use std::{fs, io::Write};
 const V1: &str = "d04c13c4d00947807bebb032cb2dade8c8897044";
 const V2: &str = "7c36faeb61fee68dc7db7b2f5985b0e399d65493";
+
+fn fixture_pack() -> Result<Vec<u8>> {
+    include_str!("fixtures/versions.pack.hex")
+        .trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .collect()
+}
 
 #[cfg(unix)]
 #[test]
@@ -26,14 +37,8 @@ fn update_never_overwrites_another_repositories_pin() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let upstream = tmp.path().join("upstream.git");
     let git = git2::Repository::init_bare(&upstream)?;
-    let bytes = include_str!("fixtures/versions.pack.hex")
-        .trim()
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
-        .collect::<Vec<_>>();
+    let bytes = fixture_pack()?;
+
     let odb = git.odb()?;
     let mut pack = odb.packwriter()?;
     pack.write_all(&bytes)?;
@@ -49,7 +54,10 @@ fn update_never_overwrites_another_repositories_pin() -> Result<()> {
     };
     set_version(V1)?;
     let specs = [Spec {
-        src: upstream.to_str().unwrap().into(),
+        src: upstream
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("expected UTF-8 path"))?
+            .into(),
         version: "stable".into(),
     }];
     let cache = Cache::new(&tmp.path().join("data"));
@@ -68,7 +76,7 @@ fn update_never_overwrites_another_repositories_pin() -> Result<()> {
         cache.snapshot(&first.plugins[0])?.get("lua/demo/init.lua"),
         Some(b"return {version=1}\n".as_slice())
     );
-    assert!(cache.clean(&[])?.is_empty());
+    assert_eq!(cache.clean(&[])?, Vec::<std::path::PathBuf>::new());
     cache.update(&b, &specs)?;
     assert_eq!(cache.clean(&[])?.len(), 1);
     assert!(cache.snapshot(&first.plugins[0]).is_err());
@@ -91,14 +99,8 @@ fn lock_validation_tracks_version_ignores_order_and_clean_prunes_missing_repos()
     let tmp = tempfile::tempdir()?;
     let upstream = tmp.path().join("upstream.git");
     let git = git2::Repository::init_bare(&upstream)?;
-    let bytes = include_str!("fixtures/versions.pack.hex")
-        .trim()
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
-        .collect::<Vec<_>>();
+    let bytes = fixture_pack()?;
+
     let odb = git.odb()?;
     let mut pack = odb.packwriter()?;
     pack.write_all(&bytes)?;
@@ -112,11 +114,17 @@ fn lock_validation_tracks_version_ignores_order_and_clean_prunes_missing_repos()
 
     // Direct 40-char commit SHA pinning works without refs.
     let spec_v1 = [Spec {
-        src: upstream.to_str().unwrap().into(),
+        src: upstream
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("expected UTF-8 path"))?
+            .into(),
         version: V1.into(),
     }];
     let spec_v2 = [Spec {
-        src: upstream.to_str().unwrap().into(),
+        src: upstream
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("expected UTF-8 path"))?
+            .into(),
         version: V2.into(),
     }];
     let lock_a = cache.sync(&repo_a, &spec_v1)?;

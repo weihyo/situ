@@ -4,6 +4,9 @@
 ///
 /// Write `$${expr}` to emit a literal `${expr}` without expanding it.
 /// Bare `$$` not followed by `{` is preserved verbatim (important for shell scripts).
+///
+/// # Errors
+/// Returns the caller's error for invalid syntax or a failed variable lookup.
 pub fn expand<E>(
     input: &str,
     depth: u8,
@@ -56,6 +59,7 @@ pub fn expand<E>(
 }
 
 /// Returns true if `input` contains any `${...}` expression or `$${` escape sequence.
+#[must_use]
 pub fn has_template_syntax(input: &str) -> bool {
     input.contains("${")
 }
@@ -65,7 +69,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expands_variables_and_preserves_escaped_braces_and_shell_pid() {
+    fn expands_variables_and_preserves_escaped_braces_and_shell_pid() -> Result<(), &'static str> {
         let out = expand(
             "echo $$ ${name} $${PATH} ${env:MISSING:-fallback}",
             0,
@@ -75,9 +79,9 @@ mod tests {
                 _ => Err("unknown"),
             },
             &|| "syntax",
-        )
-        .unwrap();
+        )?;
         assert_eq!(out, "echo $$ situ ${PATH} fallback");
+        Ok(())
     }
 
     #[test]

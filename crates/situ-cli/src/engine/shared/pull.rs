@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BTreeMap, Claims, Env, Groups, Ledger, Op, Owner, Path, PathBuf, R, Root, Selector, Serialize,
+    Unit, Value, check_replace, disk, document, err, fingerprint, fs, json, live, read_doc, save,
+};
 use toml_edit::{DocumentMut, Item};
 
 use crate::engine::reverse::git_idle;
@@ -119,7 +122,7 @@ fn rewrite_literal(
             v = Value::String(format!("{body}\n"));
         }
     }
-    let mut new = serde::Serialize::serialize(&v, toml_edit::ser::ValueSerializer::new())?;
+    let mut new = Serialize::serialize(&v, toml_edit::ser::ValueSerializer::new())?;
     ensure!(json_literal(&new)? == v, "unrepresentable literal");
     *new.decor_mut() = slot.decor().clone();
     *slot = new;

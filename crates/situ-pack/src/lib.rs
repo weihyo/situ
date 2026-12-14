@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Offline snapshots and explicit Git package management. Only sync/update may fetch.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ const MAX_FILES: usize = 8192;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Repository-relative plugin roots. Parsing a manifest never probes the filesystem.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(try_from = "Vec<String>")]
 pub struct LuaDirs(Vec<String>);
 
@@ -42,8 +44,19 @@ pub struct Snapshot {
     bytes: usize,
     entries: usize,
 }
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("file_count", &self.files.len())
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 impl Snapshot {
     /// Merge local packages under one size limit and one content digest.
+    ///
+    /// # Errors
+    /// Fails on invalid roots, conflicting files or snapshot limits.
     pub fn local(repo: &Path, dirs: Option<&LuaDirs>) -> Result<Option<Self>> {
         let Some(dirs) = dirs else {
             let root = repo.join("lua");
@@ -68,6 +81,9 @@ impl Snapshot {
         Ok(Some(tree))
     }
 
+    /// Capture a local package tree.
+    /// # Errors
+    /// Fails on unsupported entries, read errors or size limits.
     pub fn read(root: &Path) -> Result<Self> {
         directory(root)?;
         let mut this = Self::default();
@@ -108,9 +124,12 @@ impl Snapshot {
         }
         Ok(())
     }
+    /// Look up captured bytes by relative path.
     pub fn get(&self, path: &str) -> Option<&[u8]> {
         self.files.get(path).map(Vec::as_slice)
     }
+    /// Hash paths and content in stable order.
+    #[must_use]
     pub fn digest(&self) -> String {
         let mut h = blake3::Hasher::new_derive_key("situ plugin file tree v1");
         for name in &self.dirs {
@@ -128,6 +147,9 @@ impl Snapshot {
         h.finalize().to_hex().to_string()
     }
 }
+/// Capture and hash a package tree.
+/// # Errors
+/// Fails if the tree cannot be captured safely.
 pub fn tree_digest(root: &Path) -> Result<String> {
     Ok(Snapshot::read(root)?.digest())
 }
@@ -173,23 +195,33 @@ fn valid_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Plugin source requested by a repository.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Spec {
+    /// Source repository location.
     pub src: String,
+    /// Requested version selector.
     pub version: String,
 }
+/// Immutable package resolution.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Locked {
+    /// Source repository location.
     pub src: String,
+    /// Version selector used to resolve the revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Pinned Git revision.
     pub rev: String,
+    /// Digest of the approved tree.
     pub tree_hash: String,
 }
+/// Repository pins used for offline loading.
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Lockfile {
+    /// Resolved plugins.
     pub plugins: Vec<Locked>,
 }
 fn hex(s: &str, n: usize) -> bool {
@@ -211,6 +243,9 @@ impl Locked {
 }
 impl Lockfile {
     /// Read only. A missing or malformed lock is an error.
+    ///
+    /// # Errors
+    /// Fails if the lock cannot be read or parsed.
     pub fn read(repo: &Path) -> Result<Self> {
         let path = repo.join("situ-lock.json");
         let m = fs::symlink_metadata(&path)?;
@@ -227,6 +262,9 @@ impl Lockfile {
         Ok(l)
     }
     /// Validate lock entries against declared specs regardless of declaration order.
+    ///
+    /// # Errors
+    /// Fails if the declarations and pins disagree.
     pub fn validate(&self, specs: &[Spec]) -> Result<()> {
         ensure!(
             self.plugins.len() == specs.len(),
@@ -259,12 +297,14 @@ fn persist<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 /// Shared, write-serialized cache. All paths passed to clean must be registered repositories.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
     isolated: Option<PathBuf>,
 }
 impl Cache {
+    /// Locate the shared cache under a data directory without creating it.
+    #[must_use]
     pub fn new(data_dir: &Path) -> Self {
         Self {
             root: data_dir.join("situ/plugins"),
@@ -273,6 +313,9 @@ impl Cache {
     }
     /// Use for `--home` writes. The derived data directory must be under that home.
     /// No symlink or junction can serve as a cache directory component.
+    ///
+    /// # Errors
+    /// Fails on ambiguous paths or a data directory outside the home.
     pub fn isolated(data_dir: &Path, home: &Path) -> Result<Self> {
         directory(home)?;
         let rel = data_dir
@@ -290,7 +333,8 @@ impl Cache {
         })
     }
     fn lock(&self) -> Result<fs::File> {
-        let data = self.root.parent().unwrap().parent().unwrap();
+        let base = self.root.parent().context("missing cache parent")?;
+        let data = base.parent().context("missing data directory")?;
         if let Some(home) = &self.isolated {
             directory(home)?;
             let mut parent = home.clone();
@@ -307,7 +351,7 @@ impl Cache {
             fs::create_dir_all(data)?;
             directory(data)?;
         }
-        for d in [self.root.parent().unwrap(), &self.root] {
+        for d in [base, &self.root] {
             match fs::create_dir(d) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -329,18 +373,27 @@ impl Cache {
         Ok(f)
     }
     /// No network, no writes. Verify entire version before returning executable bytes.
+    ///
+    /// # Errors
+    /// Fails if the cached tree is missing or its digest differs.
     pub fn snapshot(&self, p: &Locked) -> Result<Snapshot> {
         let dir = self.root.join(p.rel()?);
         directory(&self.root)?;
-        directory(dir.parent().unwrap())?;
+        directory(dir.parent().context("missing package directory")?)?;
         let s = Snapshot::read(&dir)?;
         ensure!(s.digest() == p.tree_hash, "plugin cache digest mismatch");
         Ok(s)
     }
+    /// Refresh package resolutions and write the resulting lock.
+    /// # Errors
+    /// Fails on lock contention, fetch, validation or publication errors.
     pub fn update(&self, repo: &Path, specs: &[Spec]) -> Result<Lockfile> {
         self.install(repo, specs, true)
     }
     /// Populate exactly the pinned revisions, or create the initial lock if absent.
+    ///
+    /// # Errors
+    /// Fails if pins are inconsistent or a package cannot be installed.
     pub fn sync(&self, repo: &Path, specs: &[Spec]) -> Result<Lockfile> {
         self.install(repo, specs, false)
     }
@@ -457,7 +510,7 @@ impl Cache {
             "fetched pack differs from lock"
         );
         let dest = self.root.join(p.rel()?);
-        let parent = dest.parent().unwrap();
+        let parent = dest.parent().context("missing destination directory")?;
         fs::create_dir_all(parent)?;
         directory(parent)?;
         if dest.try_exists()? {
@@ -468,11 +521,17 @@ impl Cache {
         Ok(p)
     }
     /// Reads *all* registered locks before removing anything. Missing registrations are not evidence of disuse.
+    ///
+    /// # Errors
+    /// Fails if registrations cannot be checked or unused trees cannot be removed.
     pub fn clean(&self, extra_repositories: &[PathBuf]) -> Result<Vec<PathBuf>> {
         self.clean_with_options(extra_repositories, false)
     }
     /// Clean unreferenced plugin snapshots. When `prune_missing` is true, registered
     /// repository paths that no longer exist on disk are dropped from `.repositories.json`.
+    ///
+    /// # Errors
+    /// Fails on lock, inventory or removal errors.
     pub fn clean_with_options(
         &self,
         extra_repositories: &[PathBuf],
@@ -480,12 +539,11 @@ impl Cache {
     ) -> Result<Vec<PathBuf>> {
         let _lock = self.lock()?;
         let mut registered = self.registered()?;
-        let mut pruned_repos = false;
+        let before = registered.len();
         if prune_missing {
-            let before = registered.len();
             registered.retain(|r| r.exists());
-            pruned_repos = registered.len() != before;
         }
+        let pruned_repos = registered.len() != before;
         let mut repos = registered.clone();
         for repo in extra_repositories {
             if !repos.contains(repo) && !repo.join("situ-lock.json").try_exists()? {
@@ -555,11 +613,11 @@ fn export(
         valid_name(name)?;
         let dest = p.join(name);
         match e.filemode() {
-            0o040000 => {
+            0o040_000 => {
                 fs::create_dir(&dest)?;
                 export(r, &r.find_tree(e.id())?, &dest, depth + 1, budget)?;
             }
-            0o100644 | 0o100755 => {
+            0o100_644 | 0o100_755 => {
                 let (size, kind) = r.odb()?.read_header(e.id())?;
                 ensure!(kind == git2::ObjectType::Blob, "expected a Git blob");
                 budget.1 = budget.1.checked_add(size).context("pack too large")?;
@@ -570,7 +628,7 @@ fn export(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    f.set_permissions(fs::Permissions::from_mode(if e.filemode() == 0o100755 {
+                    f.set_permissions(fs::Permissions::from_mode(if e.filemode() == 0o100_755 {
                         0o755
                     } else {
                         0o644

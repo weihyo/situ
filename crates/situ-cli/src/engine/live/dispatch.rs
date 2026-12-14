@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Claim, Deserialize, Diagnostic, Env, Job, Ledger, Path, PathBuf, R, Root,
+    Serialize, Task, Value, digest, disk, err, fs, hash, json, metadata,
+};
+use situ_lua::Method as M;
 use std::process::Command as Process;
 use std::time::Duration;
 #[derive(Serialize, Deserialize, Default)]
@@ -81,30 +85,58 @@ enum Route {
         timeout: u64,
     },
 }
-fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> {
-    let id = &j.plugin;
-    let mut dep = deps(e, j, &j.dependencies)?;
+fn check_interpreter(exe: &Path, job: &Job) -> R<()> {
+    let interpreter = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if [
+        "bash",
+        "sh",
+        "zsh",
+        "fish",
+        "dash",
+        "python",
+        "python3",
+        "node",
+        "ruby",
+        "perl",
+        "pwsh",
+        "powershell",
+        "cmd",
+    ]
+    .iter()
+    .any(|s| interpreter == *s || interpreter.starts_with("python3."))
+        && job.dependencies.is_empty()
+    {
+        return Err(err("E_TRUST_PATH_REQUIRED", exe));
+    }
+    Ok(())
+}
+
+fn identity(e: &Env, r: &Root, job: &Job, path_trust: bool) -> R<(Route, String)> {
+    let id = &job.plugin;
+    let mut dep = deps(e, job, &job.dependencies)?;
     let ext = r.live.external_plugins.get(id);
     if builtin(id) {
         if ext.is_some() {
-            return Err(err("E_PLUGIN_SHADOW", &j.dir));
+            return Err(err("E_PLUGIN_SHADOW", &job.dir));
         }
         let mut programs = BTreeMap::new();
         if id == "exec" {
             for field in ["apply", "precheck", "check", "cleanup"] {
-                if let Some(argv) = j.params.get(field) {
-                    let argv = argv.as_array().ok_or_else(|| err("E_EXEC_ARGV", &j.dir))?;
+                if let Some(argv) = job.params.get(field) {
+                    let argv = argv
+                        .as_array()
+                        .ok_or_else(|| err("E_EXEC_ARGV", &job.dir))?;
                     let exe = resolve_program(
                         argv.first()
                             .and_then(Value::as_str)
-                            .ok_or_else(|| err("E_EXEC_ARGV", &j.dir))?,
-                        &j.dir,
+                            .ok_or_else(|| err("E_EXEC_ARGV", &job.dir))?,
+                        &job.dir,
                     )?;
                     dep.insert(exe.clone(), file_hash(&exe)?);
                     programs.insert(field.to_string(), exe.clone());
                     if !path_trust {
                         for arg in argv.iter().skip(1).filter_map(Value::as_str) {
-                            let p = j.dir.join(arg);
+                            let p = job.dir.join(arg);
                             if let Ok(p) = p.canonicalize()
                                 && p.starts_with(&e.repo)
                                 && !dep.keys().any(|k| p.starts_with(k))
@@ -112,28 +144,7 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
                                 return Err(err("E_TRUST_PATH_REQUIRED", &p));
                             }
                         }
-                        let interpreter = exe.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                        if [
-                            "bash",
-                            "sh",
-                            "zsh",
-                            "fish",
-                            "dash",
-                            "python",
-                            "python3",
-                            "node",
-                            "ruby",
-                            "perl",
-                            "pwsh",
-                            "powershell",
-                            "cmd",
-                        ]
-                        .iter()
-                        .any(|s| interpreter == *s || interpreter.starts_with("python3."))
-                            && j.dependencies.is_empty()
-                        {
-                            return Err(err("E_TRUST_PATH_REQUIRED", &exe));
-                        }
+                        check_interpreter(&exe, job)?;
                     }
                 }
             }
@@ -144,12 +155,12 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
                 id,
                 "builtin-v1",
                 if id == "exec" {
-                    &j.declaration
+                    &job.declaration
                 } else {
                     &Value::Null
                 },
                 if id == "exec" {
-                    &j.params
+                    &job.params
                 } else {
                     &Value::Null
                 },
@@ -160,10 +171,10 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
     if let Some(x) = ext {
         let p = e.repo.join(&x.executable);
         let p = disk(p.canonicalize(), &p)?;
-        if !p.is_file() || !(1..=300000).contains(&x.timeout_ms) {
+        if !p.is_file() || !(1..=300_000).contains(&x.timeout_ms) {
             return Err(err("E_EXTERNAL_PLUGIN", &p));
         }
-        dep.extend(deps(e, j, &x.trust_paths)?);
+        dep.extend(deps(e, job, &x.trust_paths)?);
         dep.insert(p.clone(), file_hash(&p)?);
         let d = hash(&json!([id, x, p, dep]));
         return Ok((
@@ -221,7 +232,7 @@ pub(super) struct Host<'a> {
     lua_rt: std::cell::RefCell<Option<situ_lua::RuntimePath>>,
 }
 impl<'a> Host<'a> {
-    pub fn new(e: &'a Env, r: &'a Root, j: &Job) -> R<Self> {
+    pub(in super::super) fn new(e: &'a Env, r: &'a Root, j: &Job) -> R<Self> {
         let all = grants(e)?;
         let g = all.get(&e.repo);
         let path = g.is_some_and(|g| g.repo_path);
@@ -246,11 +257,11 @@ impl<'a> Host<'a> {
             route,
             action,
             auth,
-            warnings: Default::default(),
+            warnings: std::cell::RefCell::default(),
             lua_rt: std::cell::RefCell::new(None),
         })
     }
-    pub fn health(&self, j: &Job) -> R<Value> {
+    pub(in super::super) fn health(&self, j: &Job) -> R<Value> {
         match &self.route {
             Route::Native(_) => {
                 Ok(json!({"status":"not_checked","description":self.call(j,"describe",json!({}))?}))
@@ -261,19 +272,19 @@ impl<'a> Host<'a> {
             _ => self.call(j, "health", json!({})),
         }
     }
-    pub fn check(&self, j: &Job) -> R<()> {
+    pub(in super::super) fn check(&self, j: &Job) -> R<()> {
         if j.action_digest != self.action || j.auth_digest != self.auth {
             return Err(err("E_PLAN_CHANGED", &j.dir));
         }
         Ok(())
     }
-    pub fn save(&self, l: &Ledger) -> R<()> {
+    pub(in super::super) fn save(&self, l: &Ledger) -> R<()> {
         super::save(self.e, &self.r.repo_id, l)
     }
-    pub fn call(&self, j: &Job, method: &str, req: Value) -> R<Value> {
+    pub(in super::super) fn call(&self, j: &Job, method: &str, req: Value) -> R<Value> {
         self.collect(j, self.dispatch(j, method, req, None)?)
     }
-    pub fn call_write(
+    pub(in super::super) fn call_write(
         &self,
         j: &Job,
         method: &str,
@@ -294,12 +305,66 @@ impl<'a> Host<'a> {
         }
         Ok(reply)
     }
+    fn dispatch_external(
+        &self,
+        j: &Job,
+        program: &Path,
+        timeout: u64,
+        method: &str,
+        req: &Value,
+        mut cb: Option<&mut dyn FnMut(Value) -> R<()>>,
+    ) -> R<Value> {
+        if self.e.isolated {
+            return Err(err("E_ISOLATED_EXEC", program));
+        }
+        let mut command = Process::new(program);
+        command.current_dir(&j.dir);
+        let mut line = serde_json::to_vec(&json!({"method":method,"request":req}))
+            .map_err(|_| err("E_PLUGIN_PROTOCOL", program))?;
+        line.push(b'\n');
+        let o = situ_pal::process::run_input(command, Duration::from_millis(timeout), &line)
+            .map_err(|_| err("E_PLUGIN_PROCESS", program))?;
+        let non_empty: Vec<&[u8]> = o
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !o.status.success() {
+            if let Some(callback) = cb.as_mut() {
+                for raw in &non_empty {
+                    if let Ok(v) = serde_json::from_slice::<Value>(raw)
+                        && let Some(cp) = v.get("checkpoint")
+                    {
+                        let _ = callback(cp.clone());
+                    }
+                }
+            }
+            return Err(err("E_PLUGIN_PROCESS", program));
+        }
+        let Some((last, prior)) = non_empty.split_last() else {
+            return Err(err("E_PLUGIN_PROTOCOL", program));
+        };
+        for raw in prior {
+            let v: Value =
+                serde_json::from_slice(raw).map_err(|_| err("E_PLUGIN_PROTOCOL", program))?;
+            let Some(cp) = v.get("checkpoint") else {
+                return Err(err("E_PLUGIN_PROTOCOL", program));
+            };
+            if let Some(callback) = cb.as_mut() {
+                callback(cp.clone())?;
+            } else {
+                return Err(err("E_PLUGIN_PROTOCOL", program));
+            }
+        }
+        serde_json::from_slice(last).map_err(|_| err("E_PLUGIN_PROTOCOL", program))
+    }
+
     fn dispatch(
         &self,
         j: &Job,
         method: &str,
         mut req: Value,
-        mut cb: Option<&mut dyn FnMut(Value) -> R<()>>,
+        cb: Option<&mut dyn FnMut(Value) -> R<()>>,
     ) -> R<Value> {
         if matches!(method, "apply" | "apply_batch" | "cleanup") {
             let fresh = Self::new(self.e, self.r, j)?;
@@ -333,50 +398,7 @@ impl<'a> Host<'a> {
                 situ_plugins::call(&j.plugin, method, &req).map_err(|x| plugin_error(&x, &j.dir))
             }
             Route::External { program, timeout } => {
-                if self.e.isolated {
-                    return Err(err("E_ISOLATED_EXEC", program));
-                }
-                let mut command = Process::new(program);
-                command.current_dir(&j.dir);
-                let mut line = serde_json::to_vec(&json!({"method":method,"request":req}))
-                    .map_err(|_| err("E_PLUGIN_PROTOCOL", program))?;
-                line.push(b'\n');
-                let o =
-                    situ_pal::process::run_input(command, Duration::from_millis(*timeout), &line)
-                        .map_err(|_| err("E_PLUGIN_PROCESS", program))?;
-                let non_empty: Vec<&[u8]> = o
-                    .stdout
-                    .split(|b| *b == b'\n')
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !o.status.success() {
-                    if let Some(callback) = cb.as_mut() {
-                        for raw in &non_empty {
-                            if let Ok(v) = serde_json::from_slice::<Value>(raw)
-                                && let Some(cp) = v.get("checkpoint")
-                            {
-                                let _ = callback(cp.clone());
-                            }
-                        }
-                    }
-                    return Err(err("E_PLUGIN_PROCESS", program));
-                }
-                let Some((last, prior)) = non_empty.split_last() else {
-                    return Err(err("E_PLUGIN_PROTOCOL", program));
-                };
-                for raw in prior {
-                    let v: Value = serde_json::from_slice(raw)
-                        .map_err(|_| err("E_PLUGIN_PROTOCOL", program))?;
-                    let Some(cp) = v.get("checkpoint") else {
-                        return Err(err("E_PLUGIN_PROTOCOL", program));
-                    };
-                    if let Some(callback) = cb.as_mut() {
-                        callback(cp.clone())?;
-                    } else {
-                        return Err(err("E_PLUGIN_PROTOCOL", program));
-                    }
-                }
-                serde_json::from_slice(last).map_err(|_| err("E_PLUGIN_PROTOCOL", program))
+                self.dispatch_external(j, program, *timeout, method, &req, cb)
             }
             Route::Lua { local, lock } => {
                 let mut cached = self.lua_rt.borrow_mut();
@@ -395,8 +417,10 @@ impl<'a> Host<'a> {
                     .map_err(|_| err("E_PLUGIN_LOAD", &j.dir))?;
                     *cached = Some(rt);
                 }
-                let rt = cached.as_ref().unwrap();
-                use situ_lua::Method as M;
+                let rt = cached
+                    .as_ref()
+                    .ok_or_else(|| err("E_PLUGIN_LOAD", &j.dir))?;
+
                 let method = match method {
                     "health" => M::Health,
                     "describe" => M::Describe,
@@ -430,8 +454,8 @@ impl<'a> Host<'a> {
                     )
                     .map_err(|_| anyhow::anyhow!("checkpoint failed"))
                 };
-                let checkpoint = matches!(method, M::Apply)
-                    .then_some(&mut persist as &mut dyn FnMut(Value) -> anyhow::Result<()>);
+                let checkpoint: Option<&mut dyn FnMut(Value) -> anyhow::Result<()>> =
+                    matches!(method, M::Apply).then_some(&mut persist);
                 rt.call(&j.plugin, method, &req, &ctx, checkpoint)
                     .map_err(|x| plugin_error(&x, &j.dir))
             }

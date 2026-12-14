@@ -32,9 +32,89 @@ fn tag(status: &str) -> &'static str {
     }
 }
 
-pub(crate) fn render(report: &Value) -> String {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "Keep this internal boundary explicit to satisfy unreachable_pub"
+)]
+pub(super) fn render(report: &Value) -> String {
     let mut out = String::new();
 
+    render_summary(&mut out, report);
+
+    render_items(&mut out, report);
+
+    if let Some(diffs) = report.get("diffs").and_then(Value::as_array)
+        && !diffs.is_empty()
+    {
+        let _ = writeln!(out, "\nDiffs:");
+        for d in diffs {
+            let label = d
+                .get("target")
+                .or_else(|| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("<item>");
+            if d.get("redacted") == Some(&Value::Bool(true)) {
+                let _ = writeln!(out, "  {label}: [redacted]");
+            } else if d.get("binary") == Some(&Value::Bool(true)) {
+                let _ = writeln!(out, "  {label}: [binary file differs]");
+            } else if let Some(unified) = d.get("unified").and_then(Value::as_str) {
+                let _ = write!(out, "{unified}");
+            } else if d.get("kind").and_then(Value::as_str) == Some("link") {
+                let _ = writeln!(
+                    out,
+                    "  link {label}: {} -> {}",
+                    d.get("from").and_then(Value::as_str).unwrap_or("(absent)"),
+                    d.get("to").and_then(Value::as_str).unwrap_or("(removed)")
+                );
+            } else if d.get("repo_value").is_some() || d.get("local_value").is_some() {
+                let _ = writeln!(out, "  {label}:");
+                let _ = writeln!(out, "    - repo:  {}", d["repo_value"]);
+                let _ = writeln!(out, "    + local: {}", d["local_value"]);
+            }
+        }
+    }
+
+    if let Some(warnings) = report.get("warnings").and_then(Value::as_array)
+        && !warnings.is_empty()
+    {
+        let _ = writeln!(out, "\nWarnings:");
+        for w in warnings {
+            let code = w.get("code").and_then(Value::as_str).unwrap_or("W_WARNING");
+            let msg = w.get("message").and_then(Value::as_str).unwrap_or("");
+            if msg.is_empty() {
+                let _ = writeln!(out, "  ! {code}");
+            } else {
+                let _ = writeln!(out, "  ! {code}: {msg}");
+            }
+        }
+    }
+
+    if let Some(digest) = report.get("plan_digest").and_then(Value::as_str) {
+        let _ = writeln!(out, "\nplan_digest: {digest}");
+    }
+
+    if let Some(resolutions) = report.get("resolutions").and_then(Value::as_array)
+        && !resolutions.is_empty()
+    {
+        let _ = writeln!(out, "\nNext:");
+        for r in resolutions {
+            if let (Some(id), Some(argv)) = (
+                r.get("id").and_then(Value::as_str),
+                r.get("argv").and_then(Value::as_array),
+            ) {
+                let _ = writeln!(out, "  {id}: {}", format_argv(argv));
+            }
+        }
+    }
+
+    if out.is_empty() {
+        format!("{report:#}\n")
+    } else {
+        out
+    }
+}
+
+fn render_summary(out: &mut String, report: &Value) {
     if let Some(summary) = report.get("summary").and_then(Value::as_object) {
         let outcome = summary
             .get("outcome")
@@ -117,7 +197,9 @@ pub(crate) fn render(report: &Value) -> String {
                 .join(", ")
         );
     }
+}
 
+fn render_items(out: &mut String, report: &Value) {
     if let Some(items) = report.get("items").and_then(Value::as_array)
         && !items.is_empty()
     {
@@ -163,75 +245,5 @@ pub(crate) fn render(report: &Value) -> String {
                 }
             }
         }
-    }
-
-    if let Some(diffs) = report.get("diffs").and_then(Value::as_array)
-        && !diffs.is_empty()
-    {
-        let _ = writeln!(out, "\nDiffs:");
-        for d in diffs {
-            let label = d
-                .get("target")
-                .or_else(|| d.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("<item>");
-            if d.get("redacted") == Some(&Value::Bool(true)) {
-                let _ = writeln!(out, "  {label}: [redacted]");
-            } else if d.get("binary") == Some(&Value::Bool(true)) {
-                let _ = writeln!(out, "  {label}: [binary file differs]");
-            } else if let Some(unified) = d.get("unified").and_then(Value::as_str) {
-                let _ = write!(out, "{unified}");
-            } else if d.get("kind").and_then(Value::as_str) == Some("link") {
-                let _ = writeln!(
-                    out,
-                    "  link {label}: {} -> {}",
-                    d.get("from").and_then(Value::as_str).unwrap_or("(absent)"),
-                    d.get("to").and_then(Value::as_str).unwrap_or("(removed)")
-                );
-            } else if d.get("repo_value").is_some() || d.get("local_value").is_some() {
-                let _ = writeln!(out, "  {label}:");
-                let _ = writeln!(out, "    - repo:  {}", d["repo_value"]);
-                let _ = writeln!(out, "    + local: {}", d["local_value"]);
-            }
-        }
-    }
-
-    if let Some(warnings) = report.get("warnings").and_then(Value::as_array)
-        && !warnings.is_empty()
-    {
-        let _ = writeln!(out, "\nWarnings:");
-        for w in warnings {
-            let code = w.get("code").and_then(Value::as_str).unwrap_or("W_WARNING");
-            let msg = w.get("message").and_then(Value::as_str).unwrap_or("");
-            if msg.is_empty() {
-                let _ = writeln!(out, "  ! {code}");
-            } else {
-                let _ = writeln!(out, "  ! {code}: {msg}");
-            }
-        }
-    }
-
-    if let Some(digest) = report.get("plan_digest").and_then(Value::as_str) {
-        let _ = writeln!(out, "\nplan_digest: {digest}");
-    }
-
-    if let Some(resolutions) = report.get("resolutions").and_then(Value::as_array)
-        && !resolutions.is_empty()
-    {
-        let _ = writeln!(out, "\nNext:");
-        for r in resolutions {
-            if let (Some(id), Some(argv)) = (
-                r.get("id").and_then(Value::as_str),
-                r.get("argv").and_then(Value::as_array),
-            ) {
-                let _ = writeln!(out, "  {id}: {}", format_argv(argv));
-            }
-        }
-    }
-
-    if out.is_empty() {
-        format!("{report:#}\n")
-    } else {
-        out
     }
 }

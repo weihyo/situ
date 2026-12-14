@@ -1,12 +1,19 @@
 use super::*;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
-use situ_protocol::*;
+use situ_protocol::{
+    ApplyResponse, Batch, Description, DiscoveredItem, Effector, InspectRequest, InspectResponse,
+    Observation, ReadItem, Store, WriteIntent, WriteResult,
+};
 
 /// Bind one namespaced export and its already-approved execution context to a protocol port.
+#[derive(Debug)]
 pub struct Port<'a> {
+    /// Approved module search path.
     pub runtime: &'a RuntimePath,
+    /// Namespaced export.
     pub name: &'a str,
+    /// Grants for this invocation.
     pub context: &'a Context<'a>,
 }
 impl Port<'_> {

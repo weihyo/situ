@@ -1,9 +1,75 @@
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, Claim, Constraint, Diagnostic, Env, Host, Job, Kind, Ledger, Mode, PathBuf,
+    Plan, Policy, PullNewKeys, R, Root, Row, Task, Value, cleanup_intent_digest, digest, disk,
+    dispatch, err, expand, fs, hash, json, metadata, normalize_store_value, plugin_id, removal,
+    runtime, schema, store, units, valid_id,
+};
 impl Plan {
-    pub(in super::super) fn changed(&self) -> bool {
+    pub(in super::super) const fn changed(&self) -> bool {
         !self.jobs.is_empty() || !self.removals.is_empty()
     }
 }
+struct JobSpec<'a> {
+    id: String,
+    plugin: String,
+    params: Value,
+    stage: String,
+    dependencies: Vec<PathBuf>,
+    extra_conflicts: &'a [String],
+    declaration: Value,
+    task: Task,
+}
+
+impl JobSpec<'_> {
+    fn resolve(
+        self,
+        e: &Env,
+        dir: &std::path::Path,
+        names: &mut BTreeSet<String>,
+        unit_conflicts: &[String],
+    ) -> R<Job> {
+        let Self {
+            id,
+            plugin,
+            params,
+            stage,
+            dependencies,
+            extra_conflicts,
+            declaration,
+            task,
+        } = self;
+        if !plugin_id(&plugin) || !names.insert(id.clone()) {
+            return Err(err("E_PLUGIN_ID", dir));
+        }
+        let params = expand(params, e, dir)?;
+        if !params.is_object() {
+            return Err(err("E_PLUGIN_PARAMS", dir));
+        }
+        Ok(Job {
+            id,
+            plugin,
+            stage,
+            params,
+            dir: dir.to_owned(),
+            task,
+            claims: vec![],
+            input_hash: String::new(),
+            requested_address_digest: None,
+            action_digest: String::new(),
+            auth_digest: String::new(),
+            decision: "unplanned",
+            evidence: Value::Null,
+            dependencies,
+            conflicts: unit_conflicts
+                .iter()
+                .chain(extra_conflicts)
+                .cloned()
+                .collect(),
+            declaration,
+        })
+    }
+}
+
 pub(super) fn jobs(
     e: &Env,
     r: &Root,
@@ -13,56 +79,18 @@ pub(super) fn jobs(
     let mut out = vec![];
     let mut active = BTreeSet::new();
     for (unit, dir, u) in units(e, r, selection)? {
-        if !valid_id(&unit) || u.unit.name != unit {
+        if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));
         }
         if let Some(l) = l
-            && !u.unit.when.enabled(r, l, &dir)?
+            && !u.identity.when.enabled(r, l, &dir)?
         {
             continue;
         }
         active.insert(unit.clone());
         let mut names = BTreeSet::new();
-        let mut make = |id: String,
-                        plugin: String,
-                        params: Value,
-                        stage: String,
-                        dependencies: Vec<PathBuf>,
-                        extra_conflicts: &[String],
-                        declaration: Value,
-                        task: Task|
-         -> R<()> {
-            if !plugin_id(&plugin) || !names.insert(id.clone()) {
-                return Err(err("E_PLUGIN_ID", &dir));
-            }
-            let params = expand(params, e, &dir)?;
-            if !params.is_object() {
-                return Err(err("E_PLUGIN_PARAMS", &dir));
-            }
-            out.push(Job {
-                id,
-                plugin,
-                stage,
-                params,
-                dir: dir.clone(),
-                task,
-                claims: vec![],
-                input_hash: String::new(),
-                requested_address_digest: None,
-                action_digest: String::new(),
-                auth_digest: String::new(),
-                decision: "unplanned",
-                evidence: Value::Null,
-                dependencies,
-                conflicts: u
-                    .unit
-                    .conflict_processes
-                    .iter()
-                    .chain(extra_conflicts)
-                    .cloned()
-                    .collect(),
-                declaration,
-            });
+        let mut make = |spec: JobSpec<'_>| -> R<()> {
+            out.push(spec.resolve(e, &dir, &mut names, &u.identity.conflict_processes)?);
             Ok(())
         };
         for (index, s) in u.stores.into_iter().enumerate() {
@@ -94,17 +122,17 @@ pub(super) fn jobs(
                 {
                     return Err(err("E_STORE_CONSTRAINT", &dir));
                 }
-                if (k.is_empty() && s.store != "win-reg") || k.contains('\0') {
+                if (k.is_empty() && s.plugin != "win-reg") || k.contains('\0') {
                     return Err(err("E_STORE_KEY", &dir));
                 }
-                make(
-                    format!("{unit}/store/{}/{}", s.name, digest(k.as_bytes())),
-                    s.store.clone(),
-                    s.params.clone(),
-                    s.stage.clone().unwrap_or_default(),
-                    vec![],
-                    &s.conflict_processes,
-                    json!({
+                make(JobSpec {
+                    id: format!("{unit}/store/{}/{}", s.name, digest(k.as_bytes())),
+                    plugin: s.plugin.clone(),
+                    params: s.params.clone(),
+                    stage: s.stage.clone().unwrap_or_default(),
+                    dependencies: vec![],
+                    extra_conflicts: &s.conflict_processes,
+                    declaration: json!({
                         "direction": direction,
                         "on_remove": s.on_remove.unwrap_or(r.defaults.on_remove),
                         "constraint": constraint,
@@ -112,8 +140,8 @@ pub(super) fn jobs(
                         "sensitive": s.sensitive,
                         "reversible": v == expanded && !v.to_string().contains("${")
                     }),
-                    Task::Store { key: k, desired },
-                )?;
+                    task: Task::Store { key: k, desired },
+                })?;
             }
         }
         for f in u.effects {
@@ -126,21 +154,21 @@ pub(super) fn jobs(
                 return Err(err("E_EFFECT_DECLARATION", &dir));
             }
             let decl = json!({"mode":f.mode,"on_remove":f.on_remove.unwrap_or(r.defaults.on_remove),"unknown_recovery":f.unknown_recovery,"params":if f.effector=="exec"{&f.params}else{&Value::Null}});
-            make(
-                format!("{unit}/effect/{}", f.name),
-                f.effector,
-                f.params,
-                "activate".into(),
-                f.trust_paths,
-                &f.conflict_processes,
-                decl,
-                Task::Effect {
+            make(JobSpec {
+                id: format!("{unit}/effect/{}", f.name),
+                plugin: f.effector,
+                params: f.params,
+                stage: "activate".into(),
+                dependencies: f.trust_paths,
+                extra_conflicts: &f.conflict_processes,
+                declaration: decl,
+                task: Task::Effect {
                     mode: f.mode,
                     policy: f.unknown_recovery.unwrap_or_default(),
                     watch: f.watch,
                     version: f.action_version,
                 },
-            )?;
+            })?;
         }
     }
     Ok((out, active))
@@ -169,10 +197,10 @@ pub(super) fn two_way_stores(
 ) -> R<Vec<DiscoverStore>> {
     let mut out = Vec::new();
     for (unit, dir, u) in units(e, r, selection)? {
-        if !valid_id(&unit) || u.unit.name != unit {
+        if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));
         }
-        if !u.unit.when.enabled(r, l, &dir)? {
+        if !u.identity.when.enabled(r, l, &dir)? {
             continue;
         }
         for (index, s) in u.stores.into_iter().enumerate() {
@@ -189,7 +217,7 @@ pub(super) fn two_way_stores(
             }
             if !valid_id(&s.name)
                 || (s.values.is_empty() && !matches!(s.pull_new_keys, PullNewKeys::Discover))
-                || !plugin_id(&s.store)
+                || !plugin_id(&s.plugin)
             {
                 return Err(err("E_STORE_DECLARATION", &dir));
             }
@@ -204,7 +232,7 @@ pub(super) fn two_way_stores(
                 dir: dir.clone(),
                 index,
                 name: s.name,
-                plugin: s.store,
+                plugin: s.plugin,
                 params,
                 declared_keys: s.values.keys().cloned().collect(),
                 allowed_keys: s.allowed_keys,
@@ -226,15 +254,15 @@ fn location<'a>(d: &'a Value, p: &'a Value) -> Option<&'a str> {
         })?
         .as_str()
 }
-pub(super) fn resolve_claims(j: &Job, e: &Env, desc: &Value) -> R<Vec<Claim>> {
+pub(super) fn resolve_claims(job: &Job, e: &Env, desc: &Value) -> R<Vec<Claim>> {
     let defs = desc["claims"]
         .as_array()
-        .ok_or_else(|| err("E_PLUGIN_CLAIMS", &j.dir))?;
+        .ok_or_else(|| err("E_PLUGIN_CLAIMS", &job.dir))?;
     let mut out = vec![];
     for d in defs {
-        let s = location(d, &j.params)
+        let s = location(d, &job.params)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| err("E_PLUGIN_CLAIMS", &j.dir))?;
+            .ok_or_else(|| err("E_PLUGIN_CLAIMS", &job.dir))?;
         let claim = match d["kind"].as_str() {
             Some(kind @ ("file" | "tree")) => {
                 let path = situ_lua::plugin_path(s);
@@ -275,22 +303,24 @@ pub(super) fn resolve_claims(j: &Job, e: &Env, desc: &Value) -> R<Vec<Claim>> {
                 }
             }
             Some("key" | "native_key") => {
-                let mut address = s.to_string();
-                if let Task::Store { key, .. } = &j.task {
-                    address = json!([s, key]).to_string();
-                }
-                if j.plugin == "win-reg" {
+                let mut address = if let Task::Store { key, .. } = &job.task {
+                    json!([s, key]).to_string()
+                } else {
+                    s.to_string()
+                };
+
+                if job.plugin == "win-reg" {
                     address = address.to_lowercase();
                 }
                 Claim::Key(address)
             }
             Some("service") => Claim::Service(s.into()),
-            _ => return Err(err("E_PLUGIN_CLAIMS", &j.dir)),
+            _ => return Err(err("E_PLUGIN_CLAIMS", &job.dir)),
         };
         out.push(claim);
     }
     if out.is_empty() {
-        return Err(err("E_PLUGIN_CLAIMS", &j.dir));
+        return Err(err("E_PLUGIN_CLAIMS", &job.dir));
     }
     Ok(out)
 }
@@ -301,36 +331,41 @@ pub(super) fn owner(id: &str) -> &str {
         id
     }
 }
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "Shared ownership paths and selected input projections are separate preflight inputs"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Keep per-unit probes ordered inside the parallel preflight and merge their evidence in declaration order"
 )]
 pub(in super::super) fn preflight(
     e: &Env,
     r: &Root,
-    l: &Ledger,
+    ledger: &Ledger,
     others: &BTreeMap<String, Ledger>,
     selection: &[String],
     rows: &[Row],
     shared_paths: &[PathBuf],
     projected: &BTreeMap<PathBuf, String>,
 ) -> R<Plan> {
-    let (jobs, active) = jobs(e, r, Some(l), selection)?;
+    use rayon::prelude::*;
+    let (jobs, active) = jobs(e, r, Some(ledger), selection)?;
     let mut p = Plan::default();
     let files = rows
         .iter()
         .map(|r| r.target.clone())
         .chain(shared_paths.iter().cloned())
         .chain(
-            std::iter::once(l)
+            std::iter::once(ledger)
                 .chain(others.values())
-                .flat_map(|l| l.files.keys().chain(l.shared.keys()).cloned()),
+                .flat_map(|ledger| ledger.files.keys().chain(ledger.shared.keys()).cloned()),
         )
         .map(Claim::File)
         .collect::<Vec<_>>();
     // Dependent probes within a unit retain declaration order. Independent
     // units inspect concurrently, then publish their findings in stable order.
-    use rayon::prelude::*;
+
     let mut units: BTreeMap<String, Vec<Job>> = BTreeMap::new();
     for j in jobs {
         units
@@ -352,8 +387,12 @@ pub(in super::super) fn preflight(
                     continue;
                 }
                 if matches!(j.task, Task::Store { .. })
-                    && l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved())
-                    && !l.live.cleanup_intents.contains_key(&j.id)
+                    && ledger
+                        .live
+                        .stores
+                        .get(&j.id)
+                        .is_none_or(|s| !s.unresolved())
+                    && !ledger.live.cleanup_intents.contains_key(&j.id)
                 {
                     store_groups
                         .entry((owner(&j.id), j.params.to_string()))
@@ -369,7 +408,7 @@ pub(in super::super) fn preflight(
                     && desc["kind"].as_str().is_none_or(|k| k == "store")
                     && schema::validate(&desc["params_schema"], &group[0].params, &group[0].dir)
                         .is_ok()
-                    && let Ok(batch) = store::read_many(&group, &h, l)
+                    && let Ok(batch) = store::read_many(&group, &h, ledger)
                 {
                     prefetched.extend(batch);
                 }
@@ -378,11 +417,11 @@ pub(in super::super) fn preflight(
                 if e.only.as_ref().is_some_and(|id| id != &j.id) {
                     continue;
                 }
-                let unresolved = l.live.stores.get(&j.id).filter(|s| s.unresolved());
+                let unresolved = ledger.live.stores.get(&j.id).filter(|s| s.unresolved());
                 let mut check = || -> R<()> {
                     if let Some(s) = unresolved {
                         j.evidence = json!({"intent_digest":s.intent_digest()});
-                        let claims = l
+                        let claims = ledger
                             .live
                             .plugin_claims
                             .get(&j.id)
@@ -390,12 +429,12 @@ pub(in super::super) fn preflight(
                         store::bind(&mut j, s, claims, e)?;
                     }
                     let h = Host::new(e, r, &j)?;
-                    if let Some(op_id) = l.live.cleanup_intents.get(&j.id) {
+                    if let Some(op_id) = ledger.live.cleanup_intents.get(&j.id) {
                         j.evidence = json!({"intent_digest": cleanup_intent_digest(&j.id, op_id)});
                         return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir));
                     }
-                    j.action_digest = h.action.clone();
-                    j.auth_digest = h.auth.clone();
+                    j.action_digest.clone_from(&h.action);
+                    j.auth_digest.clone_from(&h.auth);
                     if let Some(s) = unresolved {
                         store::check_binding(&j, s)?;
                     }
@@ -414,14 +453,15 @@ pub(in super::super) fn preflight(
                         })
                     }) || j.claims.iter().any(|c| {
                         files.iter().any(|f| c.conflicts(f))
-                            || others.values().any(|l| {
-                                l.live
+                            || others.values().any(|ledger| {
+                                ledger
+                                    .live
                                     .plugin_claims
                                     .values()
                                     .flatten()
                                     .any(|b| c.conflicts(b))
                             })
-                            || l.live.plugin_claims.iter().any(|(k, cs)| {
+                            || ledger.live.plugin_claims.iter().any(|(k, cs)| {
                                 cs.iter()
                                     .any(|b| (owner(k) != owner(&j.id) || c != b) && c.conflicts(b))
                             })
@@ -433,7 +473,7 @@ pub(in super::super) fn preflight(
                     }) {
                         return Err(err("E_OWNER_CONFLICT", &j.dir));
                     }
-                    if let Some(old) = l.live.plugin_claims.get(&j.id)
+                    if let Some(old) = ledger.live.plugin_claims.get(&j.id)
                         && old != &j.claims
                     {
                         return Err(err("E_CLAIM_CHANGED", &j.dir));
@@ -459,9 +499,9 @@ pub(in super::super) fn preflight(
                                                 "win-reg" | "macos-defaults" | "dconf"
                                             ) => {}
                                 _ => return Err(err("E_STORE_CONCURRENCY", &j.dir)),
-                            };
+                            }
                             let pre = prefetched.remove(&j.id);
-                            store::inspect_with_read(&mut j, &h, l, pre)?;
+                            store::inspect_with_read(&mut j, &h, ledger, pre)?;
                         }
                         Task::Effect {
                             policy, version, ..
@@ -493,7 +533,7 @@ pub(in super::super) fn preflight(
                             if j.plugin == "exec" && matches!(policy, Policy::DedupOpId) {
                                 return Err(err("E_RECOVERY_POLICY", &j.dir));
                             }
-                            runtime::inspect(&mut j, &h, l, rows, projected, &mut p.warnings)?;
+                            runtime::inspect(&mut j, &h, ledger, rows, projected, &mut p.warnings)?;
                             if j.decision == "deferred" {
                                 let after = j.evidence["after"]
                                     .as_str()
@@ -579,7 +619,7 @@ pub(in super::super) fn preflight(
         p.issues.append(&mut batch.issues);
         p.warnings.append(&mut batch.warnings);
     }
-    for (id, claims) in &l.live.plugin_claims {
+    for (id, claims) in &ledger.live.plugin_claims {
         if !p.jobs.iter().any(|j| &j.id == id) {
             if claims.iter().any(|c| files.iter().any(|f| c.conflicts(f))) {
                 p.issues.push(json!({"code":"E_OWNER_CONFLICT","id":id}));
@@ -590,21 +630,21 @@ pub(in super::super) fn preflight(
                     active.contains(unit) || selection.is_empty() && !r.units.contains_key(unit)
                 })
             {
-                match removal::prepare(id, claims, e, r, l) {
+                match removal::prepare(id, claims, e, r, ledger) {
                     Ok(remove) => p.removals.push(remove),
                     Err(Diagnostic(code, file, _, _)) => {
                         let mut issue = json!({
                             "code": code,
                             "file": file,
                             "id": id,
-                            "receipt_digest": removal::digest_receipt(id, l)
+                            "receipt_digest": removal::digest_receipt(id, ledger)
                         });
-                        if let Some(op_id) = l.live.cleanup_intents.get(id) {
+                        if let Some(op_id) = ledger.live.cleanup_intents.get(id) {
                             issue["intent_digest"] = json!(cleanup_intent_digest(id, op_id));
                         }
                         p.issues.push(issue);
                     }
-                };
+                }
             }
         }
     }
@@ -623,18 +663,18 @@ pub(in super::super) fn preflight(
 pub(in super::super) fn trust(e: &Env, r: &Root, path: bool) -> R<()> {
     let mut all = jobs(e, r, None, &[])?.0;
     for (unit, dir, u) in units(e, r, &[])? {
-        if !valid_id(&unit) || u.unit.name != unit {
+        if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));
         }
         for s in u.stores {
             if s.values.is_empty() && matches!(s.pull_new_keys, PullNewKeys::Discover) {
-                if !valid_id(&s.name) || !plugin_id(&s.store) {
+                if !valid_id(&s.name) || !plugin_id(&s.plugin) {
                     return Err(err("E_STORE_DECLARATION", &dir));
                 }
                 let params = expand(s.params, e, &dir)?;
                 all.push(Job {
                     id: format!("{unit}/store/{}", s.name),
-                    plugin: s.store,
+                    plugin: s.plugin,
                     stage: "stores".into(),
                     params,
                     dir: dir.clone(),

@@ -1,7 +1,7 @@
-use super::*;
-/// GLib parses and prints the native GVariant (no guesses from CLI display text).
-/// A dconf client and Python GI's standard GLib binding suffice; no DConf typelib.
-const BATCH_ACCESS: &str = r#"import json,os,subprocess,sys
+use super::{Command, Context, Result, V, ensure, field, json, run_input};
+/// `GLib` parses and prints the native `GVariant` (no guesses from CLI display text).
+/// A dconf client and Python GI's standard `GLib` binding suffice; no `DConf` typelib.
+const BATCH_ACCESS: &str = r"import json,os,subprocess,sys
 from gi.repository import GLib
 dconf=os.environ['SITU_DCONF_BIN']
 req=json.loads(sys.stdin.read())
@@ -28,7 +28,7 @@ for op in req['ops']:
             if x['text']!=text: raise ValueError('canonical GVariant text required')
             call('write',loc+k,text)
         out.append({'value':read_key(k)})
-print(json.dumps(out))"#;
+print(json.dumps(out))";
 
 fn invoke(loc: &str, ops: &[V]) -> Result<Vec<V>> {
     let python = situ_pal::find_program("python3", &["/usr/bin/python3", "/bin/python3"])
@@ -63,10 +63,8 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
         .iter()
         .map(|i| field(i, "key"))
         .collect::<Result<_>>()?;
-    let before = match read_batch(loc, &keys) {
-        Ok(v) => v,
-        Err(_) => {
-            return Ok(items
+    let Ok(before) = read_batch(loc, &keys) else {
+        return Ok(items
                 .iter()
                 .enumerate()
                 .map(|(idx, item)| {
@@ -77,8 +75,8 @@ pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
                     }
                 })
                 .collect());
-        }
     };
+
     let mut replies = Vec::with_capacity(items.len());
     let mut ops_to_write = Vec::new();
     let mut write_indices = Vec::new();

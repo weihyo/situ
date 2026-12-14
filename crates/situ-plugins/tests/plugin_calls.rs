@@ -1,38 +1,42 @@
+//! Built-in plugin protocol behavior.
+#![forbid(unsafe_code)]
+use anyhow::Context as _;
 use serde_json::{Value, json};
 use situ_plugins::call;
 use tempfile::tempdir;
 #[test]
-fn batch_observes_types_preconditions_and_stops_after_drift() {
-    let home = tempdir().unwrap();
-    let v = json!({"type":"reg_qword","value":18446744073709551615_u64});
+fn batch_observes_types_preconditions_and_stops_after_drift() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let v = json!({"type":"reg_qword","value":u64::MAX});
     let one = json!({"type":"reg_dword","value":1});
     let mut req = json!({"home":home.path(),"isolated_home":true,"params":{"path":"HKCU\\Software\\Fixture"},"items":[
  {"key":"first","op_id":"a","value":v,"expected":null},
  {"key":"changed","op_id":"b","value":one,"expected":one},
  {"key":"later","op_id":"c","value":one,"expected":null}]});
-    let writes = call("win-reg", "apply_batch", &req).unwrap();
+    let writes = call("win-reg", "apply_batch", &req)?;
     assert_eq!(writes["items"][0]["outcome"], "committed");
     assert_eq!(writes["items"][1]["outcome"], "not_committed");
     assert_eq!(writes["items"][2]["outcome"], "not_committed");
     req["params"]["path"] = json!("HKCU\\SOFTWARE\\FIXTURE");
     req["items"][0]["key"] = json!("FIRST");
-    let reads = call("win-reg", "read_batch", &req).unwrap();
+    let reads = call("win-reg", "read_batch", &req)?;
     assert_eq!(reads["items"][0]["value"], v);
     assert_eq!(reads["items"][0]["outcome"], "committed");
     assert!(reads["items"][1]["value"].is_null());
     assert!(reads["items"][2]["value"].is_null());
     req["items"] = json!([{"key":"First","op_id":"d","expected":v,"value":null}]);
     assert_eq!(
-        call("win-reg", "apply_batch", &req).unwrap()["items"][0]["outcome"],
+        call("win-reg", "apply_batch", &req)?["items"][0]["outcome"],
         "committed"
     );
-    let x = call("win-reg", "read_batch", &req).unwrap();
+    let x = call("win-reg", "read_batch", &req)?;
     assert!(x["items"][0]["value"].is_null());
     assert_eq!(x["items"][0]["outcome"], "committed");
+    Ok(())
 }
 #[test]
-fn win_reg_rejects_machine_hive_in_native_and_isolated_modes() {
-    let home = tempdir().unwrap();
+fn win_reg_rejects_machine_hive_in_native_and_isolated_modes() -> anyhow::Result<()> {
+    let home = tempdir()?;
     for isolated in [false, true] {
         let req = json!({
             "home": home.path(),
@@ -42,27 +46,35 @@ fn win_reg_rejects_machine_hive_in_native_and_isolated_modes() {
         });
         for method in ["read_batch", "apply_batch"] {
             assert_eq!(
-                call("win-reg", method, &req).unwrap_err().to_string(),
+                call("win-reg", method, &req)
+                    .err()
+                    .context("expected failure")?
+                    .to_string(),
                 "E_STORE_PATH"
             );
         }
     }
+    Ok(())
 }
 
 #[test]
-fn malformed_later_intent_does_not_commit_an_earlier_key() {
-    let home = tempdir().unwrap();
+fn malformed_later_intent_does_not_commit_an_earlier_key() -> anyhow::Result<()> {
+    let home = tempdir()?;
     let req = json!({"home":home.path(),"isolated_home":true,"params":{"domain":"test.preferences"},"items":[{"key":"ok","expected":null,"op_id":"first","value":{"type":"bool","value":true}},{"key":"bad","op_id":"second","value":null}]});
     assert!(call("macos-defaults", "apply_batch", &req).is_err());
-    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
+    Ok(())
 }
 #[test]
-fn isolated_calls_never_reach_host_managers() {
+fn isolated_calls_never_reach_host_managers() -> anyhow::Result<()> {
     for plugin in ["launchd", "systemd-user", "win-task", "exec"] {
-        let e = call(plugin, "apply", &json!({"isolated_home":true})).unwrap_err();
+        let e = call(plugin, "apply", &json!({"isolated_home":true}))
+            .err()
+            .context("expected failure")?;
         assert!(e.to_string().starts_with("E_ISOLATED"));
         assert!(call(plugin, "apply", &Value::Null).is_err());
     }
+    Ok(())
 }
 #[cfg(windows)]
 #[test]
@@ -80,14 +92,20 @@ fn windows_exec_requires_an_explicit_batch_contract() -> anyhow::Result<()> {
         "apply":[wrapper,"two words"],"synchronous":true
     }});
     assert_eq!(
-        call("exec", "apply", &req).unwrap_err().to_string(),
+        call("exec", "apply", &req)
+            .err()
+            .context("expected failure")?
+            .to_string(),
         "E_EXEC_NATIVE_REQUIRED"
     );
     assert!(!marker.exists());
     req["params"]["batch"] = json!(true);
     req["params"]["apply"][1] = json!("A&B");
     assert_eq!(
-        call("exec", "apply", &req).unwrap_err().to_string(),
+        call("exec", "apply", &req)
+            .err()
+            .context("expected failure")?
+            .to_string(),
         "E_EXEC_BATCH_ARG"
     );
     assert!(!marker.exists());
@@ -99,40 +117,40 @@ fn windows_exec_requires_an_explicit_batch_contract() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn exec_probes_change_only_after_the_declared_action() {
+fn exec_probes_change_only_after_the_declared_action() -> anyhow::Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
-    let home = tempdir().unwrap();
+    let home = tempdir()?;
     let program = home.path().join("fixture");
     let marker = home.path().join("literal ; spaces");
-    fs::write(&program,b"#!/bin/sh\ncase \"$1\" in\nprobe) test -f \"$2\" || exit 2;;\nwrite) printf '%s' \"$3\" > \"$2\";;\nesac\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&program,b"#!/bin/sh\ncase \"$1\" in\nprobe) test -f \"$2\" || exit 2;;\nwrite) printf '%s' \"$3\" > \"$2\";;\nesac\n")?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
     let req = json!({"isolated_home":false,"params":{"check":[program,"probe",marker],"apply":[program,"write",marker,"$(not expanded)"],"synchronous":true},"pending_dispatches":[{"attempt_id":"earlier"}]});
-    let probe = call("exec", "inspect", &req).unwrap();
+    let probe = call("exec", "inspect", &req)?;
     assert_eq!(probe["status"], "pending");
     assert_eq!(probe["previous_attempt"], "unknown");
     assert!(
-        call("exec", "apply", &req).unwrap()["settled"]
+        call("exec", "apply", &req)?["settled"]
             .as_bool()
-            .unwrap()
+            .context("missing expected item")?
     );
-    assert_eq!(fs::read(marker).unwrap(), b"$(not expanded)");
-    assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "ok");
+    assert_eq!(fs::read(marker)?, b"$(not expanded)");
+    assert_eq!(call("exec", "inspect", &req)?["status"], "ok");
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn exec_supports_env_cwd_custom_pending_codes_and_cleanup() {
+fn exec_supports_env_cwd_custom_pending_codes_and_cleanup() -> anyhow::Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
-    let home = tempdir().unwrap();
+    let home = tempdir()?;
     let sub = home.path().join("sub");
-    fs::create_dir(&sub).unwrap();
+    fs::create_dir(&sub)?;
     let program = home.path().join("fixture");
     fs::write(
         &program,
         "#!/bin/sh\ncase \"$1\" in\ncheck) test -f marker || exit 1;;\napply) printf '%s:%s' \"$SITU_TEST_VAL\" \"$(pwd)\" > marker;;\ncleanup) rm -f marker;;\nesac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    )?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
     let req = json!({
         "isolated_home": false,
         "unit_dir": home.path(),
@@ -146,18 +164,20 @@ fn exec_supports_env_cwd_custom_pending_codes_and_cleanup() {
             "synchronous": true
         }
     });
-    assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "pending");
-    assert_eq!(call("exec", "apply", &req).unwrap()["settled"], true);
-    let content = fs::read_to_string(sub.join("marker")).unwrap();
+    assert_eq!(call("exec", "inspect", &req)?["status"], "pending");
+    assert_eq!(call("exec", "apply", &req)?["settled"], true);
+    let content = fs::read_to_string(sub.join("marker"))?;
     assert!(content.starts_with("hello:"), "{content}");
-    assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "ok");
-    assert_eq!(call("exec", "cleanup", &req).unwrap()["settled"], true);
+    assert_eq!(call("exec", "inspect", &req)?["status"], "ok");
+    assert_eq!(call("exec", "cleanup", &req)?["settled"], true);
     assert!(!sub.join("marker").exists());
+    Ok(())
 }
 
 #[test]
-fn win_reg_allows_empty_default_value_name_and_defaults_accepts_data_and_date() {
-    let home = tempdir().unwrap();
+fn win_reg_allows_empty_default_value_name_and_defaults_accepts_data_and_date() -> anyhow::Result<()>
+{
+    let home = tempdir()?;
     let req = json!({
         "home": home.path(),
         "isolated_home": true,
@@ -165,10 +185,10 @@ fn win_reg_allows_empty_default_value_name_and_defaults_accepts_data_and_date() 
         "items": [{"key": "", "op_id": "op1", "expected": null, "value": {"type": "string", "value": "SituDoc"}}]
     });
     assert_eq!(
-        call("win-reg", "apply_batch", &req).unwrap()["items"][0]["outcome"],
+        call("win-reg", "apply_batch", &req)?["items"][0]["outcome"],
         "committed"
     );
-    let read = call("win-reg", "read_batch", &req).unwrap();
+    let read = call("win-reg", "read_batch", &req)?;
     assert_eq!(read["items"][0]["key"], "");
     assert_eq!(read["items"][0]["value"]["value"], "SituDoc");
 
@@ -181,7 +201,8 @@ fn win_reg_allows_empty_default_value_name_and_defaults_accepts_data_and_date() 
             {"key": "when", "op_id": "m2", "expected": null, "value": {"type": "date", "value": "2026-01-01T00:00:00Z"}}
         ]
     });
-    let res = call("macos-defaults", "apply_batch", &mac).unwrap();
+    let res = call("macos-defaults", "apply_batch", &mac)?;
     assert_eq!(res["items"][0]["outcome"], "committed");
     assert_eq!(res["items"][1]["outcome"], "committed");
+    Ok(())
 }
