@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.4] - 2026-12-14
+
+### Features
+
+- **Cargo installation**: Install the `situ` binary from crates.io with `cargo install situ-cli --locked`. The CLI and its six supporting crates share the same release version.
+
 ## [0.3.3] - 2026-12-14
 
 ### Features
