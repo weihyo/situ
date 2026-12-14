@@ -90,6 +90,8 @@ struct Root {
     #[serde(default)]
     #[schemars(with = "Vec<BTreeMap<String,String>>")]
     plugins: Vec<situ_pack::Spec>,
+    #[schemars(with = "Option<Vec<String>>")]
+    lua_dirs: Option<situ_pack::LuaDirs>,
     #[serde(flatten)]
     live: live::RootConfig,
 }

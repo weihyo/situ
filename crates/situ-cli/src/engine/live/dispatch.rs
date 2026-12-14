@@ -174,12 +174,9 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
             d,
         ));
     }
-    let path = e.repo.join("lua");
-    let local = if metadata(&path)?.is_some() {
-        Some(situ_pack::tree_digest(&path).map_err(|_| err("E_TRUST_PATH", &path))?)
-    } else {
-        None
-    };
+    let local = situ_pack::Snapshot::local(&e.repo, r.lua_dirs.as_ref())
+        .map_err(|_| err("E_TRUST_PATH", &e.repo))?
+        .map(|tree| tree.digest());
     let locked = e.repo.join("situ-lock.json");
     let lock = if metadata(&locked)?.is_some() {
         situ_pack::Lockfile::read(&e.repo).map_err(|_| err("E_PLUGIN_LOCK", &locked))?
@@ -386,8 +383,10 @@ impl<'a> Host<'a> {
                 if cached.is_none() || matches!(method, "apply" | "apply_batch" | "cleanup") {
                     let data = PathBuf::from(self.e.expand("${data_dir}", &j.dir, 0)?);
                     let cache = situ_pack::Cache::new(&data);
-                    let rt = situ_lua::RuntimePath::load(
-                        &self.e.repo,
+                    let tree = situ_pack::Snapshot::local(&self.e.repo, self.r.lua_dirs.as_ref())
+                        .map_err(|_| err("E_TRUST_PATH", &self.e.repo))?;
+                    let rt = situ_lua::RuntimePath::from_snapshot(
+                        tree,
                         local.as_deref(),
                         &cache,
                         lock,

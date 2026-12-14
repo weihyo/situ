@@ -14,6 +14,26 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILES: usize = 8192;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Repository-relative plugin roots. Parsing a manifest never probes the filesystem.
+#[derive(Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct LuaDirs(Vec<String>);
+
+impl TryFrom<Vec<String>> for LuaDirs {
+    type Error = anyhow::Error;
+
+    fn try_from(paths: Vec<String>) -> Result<Self> {
+        let mut seen = BTreeSet::new();
+        for path in &paths {
+            ensure!(seen.insert(path), "duplicate Lua directory");
+            for part in path.split('/') {
+                valid_name(part)?;
+            }
+        }
+        Ok(Self(paths))
+    }
+}
+
 /// Immutable, bounded input. Lua evaluates these exact bytes, never a second file read.
 #[derive(Default)]
 pub struct Snapshot {
@@ -23,6 +43,31 @@ pub struct Snapshot {
     entries: usize,
 }
 impl Snapshot {
+    /// Merge local packages under one size limit and one content digest.
+    pub fn local(repo: &Path, dirs: Option<&LuaDirs>) -> Result<Option<Self>> {
+        let Some(dirs) = dirs else {
+            let root = repo.join("lua");
+            return match fs::symlink_metadata(&root) {
+                Ok(_) => Self::read(&root).map(Some),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+        };
+        if dirs.0.is_empty() {
+            return Ok(None);
+        }
+        let mut tree = Self::default();
+        for path in &dirs.0 {
+            let mut root = repo.to_owned();
+            for part in path.split('/') {
+                root.push(part);
+                directory(&root)?;
+            }
+            tree.visit(&root, "", 0)?;
+        }
+        Ok(Some(tree))
+    }
+
     pub fn read(root: &Path) -> Result<Self> {
         directory(root)?;
         let mut this = Self::default();
@@ -41,6 +86,10 @@ impl Snapshot {
             self.entries += 1;
             ensure!(self.entries <= MAX_FILES, "too many pack entries");
             let key = format!("{prefix}{name}");
+            ensure!(
+                !self.dirs.contains(&key) && !self.files.contains_key(&key),
+                "duplicate plugin entry: {key}"
+            );
             let meta = fs::symlink_metadata(e.path())?;
             ensure!(!link(&meta), "links not allowed in plugin tree");
             if meta.is_dir() {
