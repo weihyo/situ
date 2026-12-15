@@ -394,7 +394,10 @@ fn guard_manifests(
     Ok(manifest_guards)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pull planning and execution share the same ledger, selection, and command options."
+)]
 pub(super) fn run(
     env: &Env,
     root: &Root,
