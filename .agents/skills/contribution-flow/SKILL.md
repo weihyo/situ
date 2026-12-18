@@ -16,7 +16,7 @@ Maintain these repository-specific settings to match the project configuration; 
 - **Issue policy**: Optional; link an existing Issue with `Closes #<issue>` when one applies (no `.github/ISSUE_TEMPLATE/` configured).
 - **PR template**: `.github/PULL_REQUEST_TEMPLATE.md`
 - **Local gate**: `make check` and `make test`
-- **Required CI checks**: `workspace (ubuntu-24.04)`, `workspace (macos-15)`, and `workspace (windows-2025)` in `.github/workflows/ci.yml`
+- **Required CI checks**: `Rust (ubuntu-24.04)`, `Rust (macos-15)`, and `Rust (windows-2025)` in `.github/workflows/ci.yml`
 - **Merge strategy**: Rebase merge after rebasing onto `origin/main` and squashing branch commits locally (`gh pr merge "<pr>" --rebase --match-head-commit "<head-sha>"`)
 - **Commit convention**: Use the rules below; no Conventional Commits `type:` prefixes
 
@@ -108,7 +108,7 @@ If the branch has multiple intermediate commits for one goal, collapse them loca
 git push --force-with-lease origin HEAD
 ```
 
-Never use bare `--force`. Wait for all required CI checks on the latest rebased PR head `<head-sha>`, including `workspace` across `ubuntu-24.04`, `macos-15`, and `windows-2025`. A partial list of passing jobs is not a pass. Inspect failures with `gh run view "<run-id>" --log-failed`; never bypass failed, pending, or skipped required checks.
+Never use bare `--force`. Wait for all required CI checks on the latest rebased PR head `<head-sha>`, including `Rust (ubuntu-24.04)`, `Rust (macos-15)`, and `Rust (windows-2025)`. A partial list of passing jobs is not a pass. Inspect failures with `gh run view "<run-id>" --log-failed`; never bypass failed, pending, or skipped required checks.
 
 ## 7. Merge when authorized
 
