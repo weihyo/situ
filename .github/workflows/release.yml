@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -141,6 +145,7 @@ jobs:
 
   release:
     name: GitHub Release & Packslip
+    timeout-minutes: 30
     needs: build
     runs-on: ubuntu-24.04
     permissions:
