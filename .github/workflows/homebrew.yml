@@ -22,7 +22,7 @@ jobs:
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         github.event.workflow_run.head_repository.full_name == github.repository))
-    uses: weihyo/homebrew-tap/.github/workflows/publish-tap.yml@a3ac2eb51f1d2671f286e5c9c8d52df149ca6166
+    uses: weihyo/homebrew-tap/.github/workflows/publish-tap.yml@55d93139346b4b07c475f97fe6ac06d041366ebb
     with:
       project: situ
     secrets:
