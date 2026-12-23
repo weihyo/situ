@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.5] - 2026-12-23
+
+### Fixes
+
+- **`launchd` plist updates**: Updating a managed `launchd` plist together with `program_arguments` no longer fails preflight with `E_SERVICE_ANCHOR`. Anchored outdated plists now defer `inspect` until the same unit publishes the updated plist, and fail with `E_DEFERRED_PRECONDITION` before dispatch if the published definition still does not match.
+
 ## [0.3.4] - 2026-12-14
 
 ### Features
