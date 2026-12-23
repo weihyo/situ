@@ -1256,6 +1256,105 @@ end,apply=function(req)situ.fs.write_atomic(req.params.path,'started');return {c
     assert_eq!(fs::read(repo.home.join("receipt"))?, b"started");
     Ok(())
 }
+
+#[test]
+fn updated_service_definition_defers_until_file_stage_and_rechecks_at_commit() -> anyhow::Result<()>
+{
+    let manifest = |content: &str, expected: &str| {
+        format!(
+            r"[unit]
+name='app'
+[[resources]]
+type='file'
+target='${{home}}/definition'
+content='{content}'
+[[effects]]
+name='start'
+effector='fixture'
+watch=['${{home}}/definition']
+[effects.params]
+path='${{home}}/receipt'
+expected='{expected}'
+"
+        )
+    };
+    let repo = Repo::new(
+        r"[[resources]]
+type='file'
+target='${home}/definition'
+content='v1'
+[[effects]]
+name='start'
+effector='fixture'
+watch=['${home}/definition']
+[effects.params]
+path='${home}/receipt'
+expected='v1'
+",
+    )?;
+    repo.lua(
+        "fixture",
+        r"return situ.effector({
+  claims={{kind='file',param='path'}},
+  inspect=function(req)
+    local def=req.home..'/definition'
+    if not situ.fs.exists(def) or situ.fs.read(def)~=req.params.expected then
+      return {status='deferred',after=def,evidence={definition=def}}
+    end
+    local cur=situ.fs.exists(req.params.path) and situ.fs.read(req.params.path) or nil
+    return {status=cur==req.params.expected and 'ok' or 'pending'}
+  end,
+  apply=function(req)
+    local body=situ.fs.read(req.home..'/definition')
+    situ.fs.write_atomic(req.params.path,body)
+    return {committed=true,settled=true}
+  end
+})",
+    )?;
+    repo.run(&["trust"], 0)?;
+    repo.run(&["apply"], 0)?;
+    assert_eq!(fs::read(repo.home.join("receipt"))?, b"v1");
+
+    // Updating both the definition file and expected argument defers inspect until file publish.
+    fs::write(repo.root.join("unit/unit.toml"), manifest("v2", "v2"))?;
+    let plan = repo.run(&["plan"], 0)?;
+    assert_eq!(plan["live"]["jobs"][0]["decision"], "deferred");
+    repo.run(
+        &[
+            "apply",
+            "--expect-plan",
+            plan["plan_digest"].as_str().context("expected a string")?,
+        ],
+        0,
+    )?;
+    assert_eq!(fs::read(repo.home.join("definition"))?, b"v2");
+    assert_eq!(fs::read(repo.home.join("receipt"))?, b"v2");
+
+    // Updating only the effect expectation without a file publish must fail preflight.
+    fs::write(repo.root.join("unit/unit.toml"), manifest("v2", "v3"))?;
+    assert!(
+        repo.run(&["apply"], 3)?
+            .to_string()
+            .contains("E_DEFERRED_PRECONDITION")
+    );
+    assert_eq!(fs::read(repo.home.join("receipt"))?, b"v2");
+
+    // Publishing a definition that still fails the precondition stops before dispatch.
+    fs::write(repo.root.join("unit/unit.toml"), manifest("v3-typo", "v3"))?;
+    assert!(
+        repo.run(&["apply"], 1)?
+            .to_string()
+            .contains("E_DEFERRED_PRECONDITION")
+    );
+    assert_eq!(fs::read(repo.home.join("definition"))?, b"v3-typo");
+    assert_eq!(fs::read(repo.home.join("receipt"))?, b"v2");
+
+    // Fixing the definition recovers cleanly without an unresolved runtime attempt.
+    fs::write(repo.root.join("unit/unit.toml"), manifest("v3", "v3"))?;
+    repo.run(&["apply"], 0)?;
+    assert_eq!(fs::read(repo.home.join("receipt"))?, b"v3");
+    Ok(())
+}
 #[test]
 fn shared_projection_matches_postwrite_evidence() -> anyhow::Result<()> {
     let repo = Repo::new(

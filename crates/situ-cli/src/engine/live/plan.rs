@@ -555,7 +555,7 @@ pub(in super::super) fn preflight(
                                             && row.unit == unit
                                             && row.kind == Kind::File
                                             && row.action == "publish"
-                                            && row.local.is_none()
+                                            && row.local.as_ref() != Some(&row.desired)
                                     });
                                 if !file_prerequisite
                                     && (!valid_id(after)

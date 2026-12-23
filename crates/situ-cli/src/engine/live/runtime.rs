@@ -378,6 +378,7 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, ledger: &mut Ledger, groups: &shared
             .cloned()
             .ok_or_else(|| err("E_LEDGER", &j.dir))?,
         "activating" => return Err(err("E_ACTIVATING", &j.dir)),
+        "deferred" => return Err(err("E_DEFERRED_PRECONDITION", &j.dir)),
         _ => return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &j.dir)),
     };
     if decision != "resend" {
