@@ -1,6 +1,6 @@
 use super::{
-    Command, Context, Duration, Output, Path, PathBuf, Result, Service, V, bail, ensure, fs,
-    receipt, run, status,
+    Command, Context, Duration, Output, Path, PathBuf, Result, Service, V, bail, ensure, field, fs,
+    json, receipt, run, status,
 };
 use std::{thread, time::Instant};
 
@@ -10,7 +10,7 @@ struct LoadedState {
     running: bool,
 }
 
-fn anchor(s: &Service<'_>, p: &V) -> Result<(Vec<String>, Vec<PathBuf>)> {
+fn installed_plist(s: &Service<'_>) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let installed = s
         .home
         .join("Library/LaunchAgents")
@@ -34,10 +34,8 @@ fn anchor(s: &Service<'_>, p: &V) -> Result<(Vec<String>, Vec<PathBuf>)> {
                 .context("E_SERVICE_ANCHOR")
         })
         .collect::<Result<Vec<_>>>()?;
-    let expected: Vec<String> = serde_json::from_value(p["program_arguments"].clone())?;
     ensure!(
         !args.is_empty()
-            && args == expected
             && dict
                 .get("Program")
                 .is_none_or(|v| v.as_string() == Some(args[0].as_str())),
@@ -62,6 +60,22 @@ fn anchor(s: &Service<'_>, p: &V) -> Result<(Vec<String>, Vec<PathBuf>)> {
         .filter(|p| !p.is_empty() && !p.contains('\0'))
         .map(PathBuf::from)
         .collect();
+    Ok((args, log_paths))
+}
+
+fn expected_arguments(p: &V) -> Result<Vec<String>> {
+    let expected: Vec<String> = serde_json::from_value(p["program_arguments"].clone())?;
+    ensure!(
+        !expected.is_empty() && expected.iter().all(|a| !a.contains(['\n', '\r'])),
+        "E_SERVICE_ANCHOR"
+    );
+    Ok(expected)
+}
+
+fn anchor(s: &Service<'_>, p: &V) -> Result<(Vec<String>, Vec<PathBuf>)> {
+    let (args, log_paths) = installed_plist(s)?;
+    let expected = expected_arguments(p)?;
+    ensure!(args == expected, "E_SERVICE_ANCHOR");
     Ok((args, log_paths))
 }
 
@@ -140,26 +154,59 @@ fn bootstrap(domain: &str, path: &str) -> Result<()> {
     bail!("E_SERVICE_DISPATCH")
 }
 
+fn dispatch_inspect(
+    service: &Service<'_>,
+    r: &V,
+    ensure_running: bool,
+    probe: impl FnOnce(&[String]) -> Result<Option<LoadedState>>,
+) -> Result<V> {
+    let p = &r["params"];
+    let args = if r["cleanup"].as_bool() != Some(true) && r["in_progress"].as_bool() != Some(true) {
+        let (installed_args, _) = installed_plist(service)?;
+        let expected = expected_arguments(p)?;
+        if installed_args != expected {
+            // Confirm any loaded job with this label still points at `service.path`.
+            let _ = probe(&expected)?;
+            let path = Path::new(field(p, "path")?);
+            return Ok(json!({
+                "status": "deferred",
+                "after": path,
+                "evidence": {"outdated_installed_definition": path},
+            }));
+        }
+        installed_args
+    } else {
+        anchor(service, p)?.0
+    };
+    let state = probe(&args)?;
+    let converged = matches!(state, Some(st) if st.argv_matches && (!ensure_running || st.running));
+    let input_changed =
+        r["input_changed"].as_bool().unwrap_or(false) && r["last_input_hash"].is_string();
+    Ok(status(if converged && !input_changed {
+        "ok"
+    } else {
+        "pending"
+    }))
+}
+
 pub(super) fn dispatch(service: &Service<'_>, m: &str, r: &V) -> Result<V> {
     let p = &r["params"];
     let ensure_running = p
         .get("ensure_running")
         .and_then(V::as_bool)
         .unwrap_or(false);
-    let (args, log_paths) = anchor(service, p)?;
     let domain = format!("gui/{}", rustix::process::getuid().as_raw());
     let target = format!("{domain}/{}", service.name);
+    if m == "inspect" {
+        return dispatch_inspect(service, r, ensure_running, |argv| {
+            loaded(service, &target, argv)
+        });
+    }
+    let (args, log_paths) = anchor(service, p)?;
     let state = loaded(service, &target, &args)?;
     let converged = |st: Option<LoadedState>| matches!(st, Some(st) if st.argv_matches && (!ensure_running || st.running));
     let input_changed =
         r["input_changed"].as_bool().unwrap_or(false) && r["last_input_hash"].is_string();
-    if m == "inspect" {
-        return Ok(status(if converged(state) && !input_changed {
-            "ok"
-        } else {
-            "pending"
-        }));
-    }
     if m == "cleanup" {
         if state.is_none() {
             return Ok(receipt(true));
@@ -317,6 +364,87 @@ mod tests {
             parse_loaded_state(&running_body, "/other/demo.plist", &argv)
                 .err()
                 .ok_or_else(|| anyhow::anyhow!("expected failure"))?
+                .to_string(),
+            "E_SERVICE_ANCHOR"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_defers_anchored_outdated_plist_and_rejects_foreign_or_cleanup() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let home = sandbox.path().canonicalize()?;
+        let repo = home.join("repo");
+        let dir = home.join("Library/LaunchAgents");
+        fs::create_dir(&repo)?;
+        fs::create_dir_all(&dir)?;
+        let label = format!("situ.test.outdated.{}", std::process::id());
+        let path = dir.join(format!("{label}.plist"));
+        let mut plist = plist::Dictionary::new();
+        plist.insert("Label".into(), plist::Value::String(label.clone()));
+        plist.insert(
+            "X-Situ-Origin".into(),
+            plist::Value::String("dotfiles".into()),
+        );
+        plist.insert(
+            "ProgramArguments".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("/usr/bin/true".into()),
+                plist::Value::String("--old".into()),
+            ]),
+        );
+        plist::Value::Dictionary(plist.clone()).to_file_xml(&path)?;
+
+        let req = json!({
+            "home": home,
+            "repo": repo,
+            "repo_id": "dotfiles",
+            "params": {
+                "name": label,
+                "path": path,
+                "program_arguments": ["/usr/bin/true", "--new"],
+            },
+        });
+        let s = Service::from_req(&req)?;
+        let resp = dispatch_inspect(&s, &req, true, |_| {
+            Ok(Some(LoadedState {
+                argv_matches: false,
+                running: true,
+            }))
+        })?;
+        assert_eq!(resp["status"], "deferred");
+        assert_eq!(resp["after"], json!(path));
+        assert_eq!(
+            resp["evidence"]["outdated_installed_definition"],
+            json!(path)
+        );
+
+        assert_eq!(
+            dispatch_inspect(&s, &req, true, |_| bail!("E_SERVICE_ANCHOR"))
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected E_SERVICE_ANCHOR for foreign loaded job"))?
+                .to_string(),
+            "E_SERVICE_ANCHOR"
+        );
+
+        for flag in ["cleanup", "in_progress"] {
+            let mut strict = req.clone();
+            strict[flag] = json!(true);
+            assert_eq!(
+                dispatch_inspect(&s, &strict, true, |_| Ok(None))
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("expected E_SERVICE_ANCHOR for {flag}"))?
+                    .to_string(),
+                "E_SERVICE_ANCHOR"
+            );
+        }
+
+        plist.remove("X-Situ-Origin");
+        plist::Value::Dictionary(plist).to_file_xml(&path)?;
+        assert_eq!(
+            dispatch_inspect(&s, &req, true, |_| Ok(None))
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("expected E_SERVICE_ANCHOR for foreign plist"))?
                 .to_string(),
             "E_SERVICE_ANCHOR"
         );
