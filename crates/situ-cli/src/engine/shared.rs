@@ -287,7 +287,7 @@ impl Fragment {
             None => root.defaults.direction.as_deref() == Some("two_way"),
         }
         .then_some(index);
-        if !self.when.enabled(root, ledger, dir)? {
+        if !self.when.enabled(root, env, dir)? {
             return Ok(());
         }
         let p = self.target.resolve(env, dir, |p| {

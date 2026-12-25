@@ -234,8 +234,8 @@ fn suggest_pull(cli: &Cli, units: &[String], plan: &str) -> Vec<String> {
     if let Some(p) = &cli.profile {
         push_opt(&mut argv, "--profile", p);
     }
-    for f in &cli.feature {
-        push_opt(&mut argv, "--feature", f);
+    for (flag, name) in cli.features.args() {
+        push_opt(&mut argv, flag, name);
     }
     if let Some(only) = &cli.only {
         push_opt(&mut argv, "--only", only);

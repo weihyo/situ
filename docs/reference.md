@@ -25,7 +25,8 @@ on_remove = "abandon" # or "prune"
 backup = true
 
 [features]
-default = ["base"]
+required = ["base"]
+default = ["desktop"]
 optional = ["work", "personal"]
 
 [vars]
@@ -43,11 +44,28 @@ git = "units/git"
 ```
 
 - `repo_id` identifies this repository in the user's ledger.
-- `[features]` declares `default` (enabled unless disabled) and `optional` feature names.
-- `[profiles.<name>]` bundles feature flags and variable overrides. Activate a profile persistently on a machine with `situ profile set <name>`, inspect it with `situ profile show`, and clear it with `situ profile clear`. Passing `--profile`, `--enable`, or `--disable` on a single command overrides features temporarily for that invocation without pruning resources owned by disabled features.
+- `[features]` declares each name in exactly one list: `required` (always on), `default` (on unless disabled), or `optional` (off unless enabled).
+- `[profiles.<name>]` adds features and overrides variables. Select a profile on this machine with `situ profile set <name>`, inspect it with `situ profile show`, or clear it with `situ profile clear`. Use `--profile <name>` to select a different profile for one command.
 - Set `lua_dirs = ["config/editor/lua", "config/terminal/lua"]` before the first table in `situ.toml` to load local plugins from `<directory>/<package>/init.lua`. Omit the key to use the optional `lua/` directory, include `"lua"` explicitly to keep it alongside other roots, or use `[]` to disable local plugins.
 - Use repository-relative paths with forward slashes. Each listed directory must exist at runtime. Links, parent traversal, and duplicate top-level names across roots are not allowed. All roots share one content hash. Review changes and run `situ trust` again when the plugin contents change.
 - `[[plugins]]` pins Lua plugin packages; `[external_plugins.<name>]` registers trusted stdio executables (enabled explicitly with `--allow-external-plugins`).
+
+### Selecting features
+
+For example, to skip desktop configuration on a server, declare `default = ["desktop"]` under `[features]` and set `when = { feature = "desktop" }` under `[unit]` in each desktop unit.
+
+```sh
+situ --disable desktop plan     # Preview without changing the machine's settings.
+situ feature disable desktop    # Save the choice without applying changes.
+situ describe --features        # Check which features are in effect.
+situ feature enable desktop     # Restore the default.
+```
+
+Situ starts with the repository defaults and the machine's saved choices, adds the selected profile's features, then applies the command's `--enable` and `--disable` flags. Both flags are repeatable. `--feature` is an alias for `--enable`. You cannot disable a required feature or pass the same name to both flags.
+
+`situ describe --features` reports the machine selection in `enabled`, opted-out defaults in `disabled`, and the result after the profile and command-line flags in `effective`. The flags do not change saved choices. Temporary selections (`--profile`, `--enable`, `--feature`, or `--disable`) skip removal of previously managed resources. Use the same selection for preview and apply.
+
+Existing ledgers keep their enabled optional features. Before saving a disabled default, upgrade all situ clients that share the state directory. Version 0.3.5 cannot read a ledger containing `disabled_features`. Use a separate `--state-dir` to test the new version alongside 0.3.5.
 
 ## Unit manifest (`unit.toml`)
 
@@ -90,16 +108,18 @@ Templates and path/parameter strings expand `${name}` placeholders:
 
 ## Conditions (`when`)
 
-Resources, stores, and effects accept a `when` table:
+Units, resources, stores, and effects accept a `when` table:
 
 ```toml
-when = { os = ["unix"], arch = ["aarch64", "x86_64"], features = ["work"], not_feature = "minimal" }
+when = { os = ["unix"], arch = ["aarch64", "x86_64"], features = ["work"], not_feature = "personal" }
 ```
 
 - `os`: Accepts `"macos"`, `"linux"`, `"windows"`, and the shorthand `"unix"` (matches `"macos"` and `"linux"`).
 - `arch`: Matches `std::env::consts::ARCH` (for example `"aarch64"`, `"x86_64"`).
 - `feature` / `features`: Requires all listed features to be active.
 - `not_feature`: Requires the listed feature to be inactive.
+
+If a unit's condition is false, situ skips the entire unit and retains its managed resources. If only a resource's condition becomes false in an active unit, the next non-temporary apply follows its `on_remove` policy.
 
 ## Common commands and exit codes
 
@@ -113,6 +133,8 @@ when = { os = ["unix"], arch = ["aarch64", "x86_64"], features = ["work"], not_f
 | `situ pull --only-drift [--expect-plan <digest>]` | Pull previewed local changes into repository sources or `unit.toml`. |
 | `situ sync --plan [--diff]` | Preview a two-way reconciliation (pull then apply) and print its combined `plan_digest`. |
 | `situ sync [--expect-plan <digest>]` | Reconcile both directions under one state lock, refusing stale plans when `--expect-plan` is given. |
+| `situ describe --features` | Show declared, saved, and effective features without probing targets. |
+| `situ feature enable\|disable <name>...` | Save feature choices for this repository on this machine. |
 | `situ profile set\|clear\|show` | Persist or inspect the machine's active profile in the ledger. |
 | `situ watch [--interval-ms <ms>] [--prefer-local] [--pull-drift]` | Poll managed targets and report drift; `--pull-drift` automatically pulls stabilized baselined local-only drift (incompatible with `--prefer-local`). |
 | `situ confirm <id> --outcome <settled\|not_committed> --expect-intent <digest>` | Resolve an interrupted runtime dispatch or cleanup intent after manually verifying host state. |

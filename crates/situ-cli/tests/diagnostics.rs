@@ -66,6 +66,64 @@ fn follow(res: &Value, status: i32) -> anyhow::Result<Value> {
     doc(&out)
 }
 #[test]
+fn feature_flags_before_and_after_the_command_both_apply_to_units() -> anyhow::Result<()> {
+    let f = Fixture::new(
+        "[unit]\nname='u'\nwhen={feature='desktop'}\n[[resources]]\ntype='file'\ncontent='prefs'\ntarget='${home}/prefs'\non_remove='prune'\n",
+    )?;
+    fs::write(
+        f.repo.join("situ.toml"),
+        "repo_id='diag'\n[features]\ndefault=['desktop','sound']\n[units]\nu='u'\n",
+    )?;
+    let target = f.home.join("prefs");
+    f.run(&["--disable", "desktop", "apply", "--disable", "sound"], 0)?;
+    assert!(!target.exists());
+    f.run(&["feature", "disable", "desktop", "sound"], 0)?;
+    f.run(&["--feature", "desktop", "apply", "--enable", "sound"], 0)?;
+    assert_eq!(fs::read(&target)?, b"prefs");
+    // Disabling an entire unit freezes its claims, even for resources marked for pruning.
+    f.run(&["apply"], 0)?;
+    assert_eq!(fs::read(target)?, b"prefs");
+    Ok(())
+}
+
+#[test]
+fn feature_declarations_and_overrides_are_checked_before_saving() -> anyhow::Result<()> {
+    let f = Fixture::new("[unit]\nname='u'\nwhen={feature='desktop'}\n")?;
+    let manifest = f.repo.join("situ.toml");
+    for other in ["required", "optional"] {
+        fs::write(
+            &manifest,
+            format!(
+                "repo_id='diag'\n[features]\ndefault=['desktop']\n{other}=['desktop']\n[units]\nu='u'\n"
+            ),
+        )?;
+        let validation = doc(&f.run(&["validate"], 3)?)?;
+        assert_eq!(validation["items"][0]["code"], "E_FEATURE_DUPLICATE");
+        assert_eq!(doc(&f.run(&["plan"], 3)?)?["code"], "E_FEATURE_DUPLICATE");
+    }
+    fs::write(
+        manifest,
+        "repo_id='diag'\n[features]\nrequired=['base']\ndefault=['desktop']\n[units]\nu='u'\n",
+    )?;
+    for (args, code) in [
+        (vec!["--disable", "base", "plan"], "E_FEATURE_REQUIRED"),
+        (vec!["--disable", "missing", "plan"], "E_FEATURE_UNKNOWN"),
+        (
+            vec!["--enable", "desktop", "--disable", "desktop", "plan"],
+            "E_FEATURE_CONFLICT",
+        ),
+        (
+            vec!["feature", "disable", "desktop", "base"],
+            "E_FEATURE_REQUIRED",
+        ),
+    ] {
+        assert_eq!(doc(&f.run(&args, 3)?)?["code"], code);
+    }
+    assert!(!f.state.join("situ/repos/diag.json").exists());
+    Ok(())
+}
+
+#[test]
 fn static_issues_point_to_the_actual_manifest_spans_even_in_event_mode() -> anyhow::Result<()> {
     let f = Fixture::new(
         "[unit]\nname='u'\n# [[resources]] is not a declaration\n\n[[resources]]\ntype='file'\ntarget='${home}/never'\n",

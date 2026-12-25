@@ -169,9 +169,7 @@ fn render_summary(out: &mut String, report: &Value) {
         }
     }
 
-    if let Some(enabled) = report.get("enabled").and_then(Value::as_array)
-        && report.get("optional").is_some()
-    {
+    if report.get("enabled").is_some() && report.get("optional").is_some() {
         let fmt_list = |k: &str| {
             let vals: Vec<&str> = report[k]
                 .as_array()
@@ -185,17 +183,12 @@ fn render_summary(out: &mut String, report: &Value) {
                 vals.join(", ")
             }
         };
-        let _ = writeln!(out, "required features: {}", fmt_list("required"));
-        let _ = writeln!(out, "optional features: {}", fmt_list("optional"));
-        let _ = writeln!(
-            out,
-            "enabled features:  {}",
-            enabled
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        let _ = writeln!(out, "required features:  {}", fmt_list("required"));
+        let _ = writeln!(out, "default features:   {}", fmt_list("default"));
+        let _ = writeln!(out, "optional features:  {}", fmt_list("optional"));
+        let _ = writeln!(out, "disabled defaults:  {}", fmt_list("disabled"));
+        let _ = writeln!(out, "enabled features:   {}", fmt_list("enabled"));
+        let _ = writeln!(out, "effective features: {}", fmt_list("effective"));
     }
 }
 
