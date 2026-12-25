@@ -613,6 +613,29 @@ fn durable_terminal_reply_needs_only_a_target_recheck() -> anyhow::Result<()> {
 }
 
 #[test]
+fn sensitive_stores_omit_public_key_labels() -> anyhow::Result<()> {
+    let repo = Repo::new(
+        "[[stores]]\nname='prefs'\nstore='macos-defaults'\nsensitive=true\ndirection='two_way'\nparams={domain='test.situ'}\nvalues={theme='blue'}",
+    )?;
+    let plan = repo.run(&["plan"], 0)?;
+    assert!(!plan.to_string().contains("theme"));
+    assert_eq!(plan["live"]["jobs"][0]["evidence"]["desired"], "[redacted]");
+    let applied = repo.run(&["apply"], 0)?;
+    assert!(applied["items"][0].get("key").is_none());
+    let path = fs::read_dir(&repo.home)?
+        .next()
+        .context("store copy")??
+        .path();
+    let mut obs: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    obs["value"]["value"] = "other".into();
+    fs::write(&path, serde_json::to_vec(&obs)?)?;
+    let pull = repo.run(&["pull-diff"], 0)?;
+    assert_eq!(pull["atoms"][0]["redacted"], true);
+    assert!(!pull.to_string().contains("theme"));
+    Ok(())
+}
+
+#[test]
 fn native_store_pull_requires_previewed_drift_and_preserves_neighboring_toml() -> anyhow::Result<()>
 {
     let repo = Repo::new(
@@ -1767,7 +1790,7 @@ codex = true
             .as_array()
             .context("missing expected item")?
             .iter()
-            .any(|b| b["code"] == "E_PENDING_ACTIVATION"),
+            .any(|b| b["code"] == "E_PENDING_ACTIVATION" && b["key"] == "antigravity"),
         "{blocked}"
     );
 
@@ -1821,6 +1844,7 @@ codex = true
         r#"{"providers":{"codex":false,"copilot":true,"antigravity":false},"pending":false}"#,
     )?;
     let sync_preview = repo.run(&["sync", "--plan", "--diff"], 0)?;
+    assert_eq!(sync_preview["pull"]["atoms"][0]["key"], "antigravity");
     let digest = sync_preview["plan_digest"]
         .as_str()
         .context("expected a string")?;

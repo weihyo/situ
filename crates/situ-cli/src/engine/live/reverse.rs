@@ -320,7 +320,17 @@ pub(in crate::engine) fn reverse(
                 return Err(err("E_OWNER_CONFLICT", &j.dir));
             }
             let path = j.dir.join("unit.toml");
-            out.atoms.push(json!({"id":j.id,"manifest":path,"unit":j.id.split('/').next(),"base":state.base,"local":obs.hash,"repo":d,"action":if rewrite{"pull"}else{"record"},"claims":j.claims,"action_digest":j.action_digest,"auth_digest":j.auth_digest}));
+            out.atoms.push(j.item(json!({
+                "manifest": path,
+                "unit": j.id.split('/').next(),
+                "base": state.base,
+                "local": obs.hash,
+                "repo": d,
+                "action": if rewrite { "pull" } else { "record" },
+                "claims": j.claims,
+                "action_digest": j.action_digest,
+                "auth_digest": j.auth_digest,
+            })));
             if rewrite {
                 if j.declaration["sensitive"] == true {
                     out.diffs.push(json!({"id": j.id, "redacted": true}));
@@ -350,7 +360,7 @@ pub(in crate::engine) fn reverse(
             Ok(())
         };
         if let Err(Diagnostic(code, file, _, _)) = collect() {
-            out.blocked.push(json!({"id":j.id,"code":code,"file":file}));
+            out.blocked.push(j.item(json!({"code":code,"file":file})));
         }
     }
 
@@ -446,6 +456,7 @@ pub(in crate::engine) fn reverse(
             {
                 continue;
             }
+            let discovered_item = |row| super::store_item(&atom_id, &key, ds.sensitive, row);
             let mut collect_discovered = || -> R<()> {
                 let activation = item.get("activation").and_then(Value::as_str);
                 if !matches!(activation, None | Some("active" | "pending_activation")) {
@@ -494,8 +505,7 @@ pub(in crate::engine) fn reverse(
                     return Err(err("E_OWNER_CONFLICT", &ds.dir));
                 }
                 let local_hash = hash(val);
-                out.atoms.push(json!({
-                    "id": atom_id,
+                out.atoms.push(discovered_item(json!({
                     "manifest": path,
                     "unit": ds.unit,
                     "base": Value::Null,
@@ -506,7 +516,7 @@ pub(in crate::engine) fn reverse(
                     "claims": key_job.claims,
                     "action_digest": key_job.action_digest,
                     "auth_digest": key_job.auth_digest,
-                }));
+                })));
                 if ds.sensitive {
                     out.diffs.push(json!({"id": atom_id, "redacted": true}));
                 } else {
@@ -532,7 +542,7 @@ pub(in crate::engine) fn reverse(
             };
             if let Err(Diagnostic(code, file, _, _)) = collect_discovered() {
                 out.blocked
-                    .push(json!({"id": atom_id, "code": code, "file": file}));
+                    .push(discovered_item(json!({"code": code, "file": file})));
             }
         }
         if e.only.is_none() {

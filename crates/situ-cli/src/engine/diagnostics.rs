@@ -612,23 +612,47 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
     ))
 }
 
+fn redact_row(row: &mut Value) {
+    fn hide_hashes(data: &mut Value) {
+        for key in ["base", "repo", "local", "desired"] {
+            if let Some(v) = data.get_mut(key).filter(|v| !v.is_null()) {
+                *v = json!("[redacted]");
+            }
+        }
+    }
+
+    hide_hashes(row);
+    if let Some(evidence) = row.get_mut("evidence") {
+        hide_hashes(evidence);
+    }
+    // Native key claims include the raw name. Redact only in the public
+    // report, after the approval digest has bound the exact addresses.
+    if let Some(claims) = row.get_mut("claims").and_then(Value::as_array_mut) {
+        for claim in claims {
+            if claim["kind"] == "key" {
+                claim["target"] = json!("[redacted]");
+            }
+        }
+    }
+    if let Some(fields) = row.as_object_mut() {
+        fields.remove("key");
+    }
+    row["redacted"] = json!(true);
+}
+
 // Warnings and health replies can contain arbitrary strings supplied by a plugin.
 // A plugin may have read a much larger physical target than the owned atom.
 fn sanitize(out: &mut Value, sources: &mut Option<Sources>) {
     // Even a digest can disclose a low-entropy preference. Keep the plan digest opaque;
     // it was computed before rendering and remains the only write approval token.
-    for key in ["files", "atoms", "items"] {
+    for key in ["files", "atoms", "items", "jobs"] {
         if let Some(rows) = out.get_mut(key).and_then(Value::as_array_mut) {
             for row in rows {
-                if row.get("local").is_some()
-                    && sources.as_mut().and_then(|s| s.sensitive(row)) != Some(false)
+                if row["redacted"] == true
+                    || (row.get("local").is_some()
+                        && sources.as_mut().and_then(|s| s.sensitive(row)) != Some(false))
                 {
-                    for key in ["base", "repo", "local", "desired"] {
-                        if let Some(v) = row.get_mut(key).filter(|v| !v.is_null()) {
-                            *v = json!("[redacted]");
-                        }
-                    }
-                    row["redacted"] = json!(true);
+                    redact_row(row);
                 }
             }
         }
@@ -970,6 +994,8 @@ fn collect_live(
                 j,
                 &[
                     "id",
+                    "key",
+                    "redacted",
                     "stage",
                     "action",
                     "decision",

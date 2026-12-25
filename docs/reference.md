@@ -12,6 +12,8 @@ When `--repo` is omitted, `situ` resolves the repository in this order:
 
 Output formatting defaults to human-readable text when stdout is a terminal and JSON when stdout is piped. Override with `--human`, `--json`, or `--json-events` (newline-delimited JSON events).
 
+For a non-sensitive store, each key-specific entry in `live.jobs`, `items`, and the pull preview's `atoms` and `blocked` lists includes the original `key`, even without `--diff`. This also applies to keys discovered during a pull. Use `id` for `--only`: different stores can share a key name. Store-wide errors and retired entries may have no key. Sensitive stores omit `key` and redact native key addresses in these reports.
+
 Run `situ completions <bash|zsh|fish|powershell>` to generate shell completion scripts.
 
 ## Repository manifest (`situ.toml`)

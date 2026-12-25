@@ -585,7 +585,7 @@ pub(in super::super) fn preflight(
                         code
                     };
                     j.decision = code;
-                    let mut issue = json!({"code":code,"file":file,"id":j.id});
+                    let mut issue = j.item(json!({"code":code,"file":file}));
                     if let Some(d) = j.evidence.get("intent_digest").filter(|v| v.is_string()) {
                         issue["intent_digest"] = d.clone();
                     }
@@ -605,7 +605,7 @@ pub(in super::super) fn preflight(
             }) {
                 j.decision = "E_OWNER_CONFLICT";
                 p.issues
-                    .push(json!({"code":j.decision,"file":j.dir,"id":j.id}));
+                    .push(j.item(json!({"code":j.decision,"file":j.dir})));
             }
         }
         p.jobs.append(&mut batch.jobs);
