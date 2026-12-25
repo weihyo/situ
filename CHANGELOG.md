@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-25
+
+### Features
+
+- **Default features**: Set `default = ["desktop"]` under `[features]` to enable `desktop` by default. Use `situ feature disable desktop` to opt out on one machine. Before saving an opt-out, upgrade every client that shares the state directory. Version 0.3.5 cannot read a ledger containing `disabled_features`.
+- **Per-command overrides**: Use `--enable` and `--disable` to override saved choices and profile settings for one command without pruning inactive resources. `--feature` remains an alias for `--enable`. Run `situ describe --features` to compare saved and effective choices.
+- **Conflict protection**: Use `--prefer-repo-if-no-conflict` with `plan` and `apply` to overwrite local-only changes or values without a baseline. If both sides changed differently, `E_CONFLICT` stops the entire plan before any writes.
+- **Missing targets**: Use `--restore-missing` to recreate a previously managed link or a missing file containing managed blocks when the declaration still matches the baseline. Removing a block from an existing file still counts as a local edit.
+- **Store keys in JSON**: Reports include the original `key` for non-sensitive store entries, including conflicts and keys discovered during a pull.
+
+### Fixes
+
+- **Plan approval**: A block plan now distinguishes a missing file from an existing file with a missing block. If the file appears or disappears after preview, run `plan` again before applying.
+- **Sensitive stores**: JSON reports no longer expose native key names through `claims` or show value hashes in diagnostic evidence.
+
 ## [0.3.5] - 2026-12-23
 
 ### Fixes
