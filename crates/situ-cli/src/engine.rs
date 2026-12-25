@@ -1358,7 +1358,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             "plan_digest": sync_plan,
             "files": rows,
             "shared": groups,
-            "live": live,
+            "live": live.report(),
             "pull": up,
             "worktree_mismatch": mismatch,
         });
@@ -1430,7 +1430,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         };
     }
     let plan = digest(key.to_string().as_bytes());
-    let mut report = json!({"plan_digest":plan,"files":rows,"shared":groups,"live":live,"worktree_mismatch":mismatch});
+    let mut report = json!({"plan_digest":plan,"files":rows,"shared":groups,"live":live.report(),"worktree_mismatch":mismatch});
     if matches!(cmd, Command::Plan { diff: true, .. }) {
         let mut diffs: Vec<Value> = rows.iter().filter_map(Row::diff_entry).collect();
         diffs.extend(groups.diffs()?);

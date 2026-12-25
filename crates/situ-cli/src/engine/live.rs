@@ -389,6 +389,25 @@ struct Job {
     decision: &'static str,
     evidence: Value,
 }
+// Claim addresses are plugin-specific and may normalize the original spelling.
+fn store_item(id: &str, key: &str, sensitive: bool, mut row: Value) -> Value {
+    row["id"] = json!(id);
+    if sensitive {
+        row["redacted"] = json!(true);
+    } else {
+        row["key"] = json!(key);
+    }
+    row
+}
+impl Job {
+    fn item(&self, mut row: Value) -> Value {
+        if let Task::Store { key, .. } = &self.task {
+            return store_item(&self.id, key, self.declaration["sensitive"] != false, row);
+        }
+        row["id"] = json!(self.id);
+        row
+    }
+}
 fn serialize_digest<S: serde::Serializer>(v: &Value, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&hash(v))
 }
@@ -483,10 +502,10 @@ pub(super) fn health(e: &Env, r: &Root, selection: &[String]) -> R<Value> {
                 } else {
                     v["status"].as_str().unwrap_or("checked")
                 };
-                checks.push(json!({"id":j.id,"status":status,"check":{"status":status}}));
+                checks.push(j.item(json!({"status":status,"check":{"status":status}})));
             }
             Err(Diagnostic(code, file, _, _)) => {
-                checks.push(json!({"id":j.id,"code":code,"file":file,"status":"blocked"}));
+                checks.push(j.item(json!({"code":code,"file":file,"status":"blocked"})));
             }
         }
     }
@@ -592,6 +611,15 @@ impl Plan {
             }
         }
     }
+    pub(super) fn report(&self) -> Value {
+        let mut report = json!(self);
+        if let Some(rows) = report["jobs"].as_array_mut() {
+            for (row, job) in rows.iter_mut().zip(&self.jobs) {
+                *row = job.item(row.take());
+            }
+        }
+        report
+    }
     pub(super) fn results(&self) -> Value {
         json!({"items":self.results,"warnings":self.warnings})
     }
@@ -660,15 +688,11 @@ impl Plan {
                     } else {
                         "applied"
                     };
-                    results.push(json!({"id": job.id, "status": status}));
+                    results.push(job.item(json!({"status": status})));
                     completed.push(PathBuf::from(&job.id));
                 }
                 Err(diag) => {
-                    results.push(json!({
-                        "id": job.id,
-                        "status": "failed",
-                        "code": diag.0
-                    }));
+                    results.push(job.item(json!({"status": "failed", "code": diag.0})));
                     if first_err.is_none() {
                         first_err = Some(diag);
                     }
@@ -755,7 +779,7 @@ impl Plan {
                 }
                 if let Err(Diagnostic(code, _, _, _)) = &result {
                     self.results
-                        .push(json!({"id":j.id,"status":"failed","code":code}));
+                        .push(j.item(json!({"status":"failed","code":code})));
                 }
                 result?;
                 if !matches!(j.decision, "ok" | "skipped") {
@@ -774,7 +798,7 @@ impl Plan {
                     } else {
                         "applied"
                     };
-                    self.results.push(json!({"id":j.id,"status":status}));
+                    self.results.push(j.item(json!({"status":status})));
                     completed.push(PathBuf::from(&j.id));
                 }
                 idx += 1;
