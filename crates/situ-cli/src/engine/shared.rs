@@ -1,3 +1,4 @@
+use situ_core::data::ForwardPolicy;
 use situ_core::document::{self, Format, Selector, fingerprint};
 mod lists;
 mod ownership;
@@ -138,6 +139,9 @@ struct Op {
 #[derive(Serialize)]
 pub(super) struct Group {
     format: Format,
+    // A missing block has the same projection whether or not its file still exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_exists: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     lock: Option<PathBuf>,
     #[serde(skip)]
@@ -409,6 +413,7 @@ impl Fragment {
         };
         let group = groups.0.entry(p.clone()).or_insert_with(|| Group {
             format,
+            target_exists: None,
             lock: lock.clone(),
             lock_create,
             atoms: BTreeMap::new(),
@@ -520,6 +525,7 @@ impl Groups {
                 continue;
             }
             let exists_on_disk = physical(p)?.is_some();
+            g.target_exists = (g.format == Format::Text).then_some(exists_on_disk);
             let text = if exists_on_disk {
                 read_doc(p)?
             } else {
@@ -561,7 +567,7 @@ impl Groups {
                 op.decide(
                     old,
                     prior.and_then(|c| c.atoms.get(key)),
-                    env.prefer_repo,
+                    env.forward,
                     exists_on_disk,
                     p,
                 )?;
@@ -594,6 +600,7 @@ impl Groups {
                 }
                 let g = self.0.entry(p.clone()).or_insert_with(|| Group {
                     format: c.format,
+                    target_exists: None,
                     lock: c.lock.clone(),
                     lock_create: false,
                     atoms: BTreeMap::new(),
@@ -897,6 +904,11 @@ impl Groups {
                     return Err(err("E_TARGET_CHANGED", p));
                 }
                 let prior = physical(p)?;
+                if g.target_exists
+                    .is_some_and(|exists| exists != prior.is_some())
+                {
+                    return Err(err("E_TARGET_CHANGED", p));
+                }
                 let before_text = read_doc(p)?;
                 let text = render_group(g, p, l, &before_text)?;
 
@@ -926,7 +938,7 @@ impl Groups {
                         situ_pal::PublishMode::Default
                     };
                     disk(
-                        situ_pal::publish(p, text.as_bytes(), m.is_some(), publish_mode),
+                        situ_pal::publish(p, text.as_bytes(), prior.is_some(), publish_mode),
                         p,
                     )?;
                 }
@@ -971,7 +983,7 @@ impl Op {
         &mut self,
         old: Option<Value>,
         prior: Option<&Owner>,
-        prefer_repo: bool,
+        policy: ForwardPolicy,
         exists_on_disk: bool,
         p: &Path,
     ) -> R<()> {
@@ -990,7 +1002,9 @@ impl Op {
             } else {
                 None
             };
+            let missing_file = !exists_on_disk && matches!(self.selector, Selector::Block { .. });
             self.action = match compare(&self.desired, self.base.as_ref(), local) {
+                change if policy.resolves(&change, missing_file) => "publish",
                 Difference::Equal { repair_base: false }
                     if prior.is_some_and(|a| a.on_remove == self.on_remove) =>
                 {
@@ -1002,15 +1016,6 @@ impl Op {
                 Difference::LocalDrift => "E_LOCAL_DRIFT",
                 Difference::Unbaselined => "E_UNBASELINED",
             };
-        }
-        if prefer_repo
-            && !self.withdrawn
-            && matches!(
-                self.action,
-                "E_CONFLICT" | "E_UNBASELINED" | "E_LOCAL_DRIFT"
-            )
-        {
-            self.action = "publish";
         }
         if self.migration.is_some()
             && (matches!(self.action, "ok" | "record")
@@ -1136,6 +1141,7 @@ mod watch_observation_tests {
             path.clone(),
             Group {
                 format: Format::Json,
+                target_exists: None,
                 lock: Some(tmp.path().join("app.lock")),
                 lock_create: false,
                 atoms: BTreeMap::new(),

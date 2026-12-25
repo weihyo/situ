@@ -613,6 +613,57 @@ fn durable_terminal_reply_needs_only_a_target_recheck() -> anyhow::Result<()> {
 }
 
 #[test]
+fn store_keys_survive_conflict_reporting_and_guarded_apply() -> anyhow::Result<()> {
+    let unit = r"[[stores]]
+name='settings'
+store='macos-defaults'
+direction='two_way'
+params={domain='test.situ'}
+values={'Editor.Theme'='blue'}
+";
+    let repo = Repo::new(unit)?;
+    let key = "Editor.Theme";
+    let plan = repo.run(&["plan"], 0)?;
+    assert_eq!(plan["live"]["jobs"][0]["key"], key);
+    assert_eq!(plan["items"][0]["key"], key);
+    assert_eq!(repo.run(&["apply"], 0)?["items"][0]["key"], key);
+    let path = fs::read_dir(&repo.home)?
+        .next()
+        .context("store copy")??
+        .path();
+    let mut obs: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    obs["value"]["value"] = "local".into();
+    let bytes = serde_json::to_vec(&obs)?;
+    fs::write(&path, &bytes)?;
+    let pull = repo.run(&["sync", "--plan"], 0)?;
+    assert_eq!(pull["pull"]["atoms"][0]["key"], key);
+    assert_eq!(pull["items"][0]["key"], key);
+    let guarded = "--prefer-repo-if-no-conflict";
+    repo.run(&["apply", "--restore-missing"], 3)?;
+    let preview = repo.run(&["plan", guarded], 0)?;
+    let manifest = repo.root.join("unit/unit.toml");
+    let original = fs::read_to_string(&manifest)?;
+    fs::write(&manifest, original.replace("blue", "new"))?;
+    let conflict = repo.run(&["sync", "--plan"], 3)?;
+    assert_eq!(conflict["pull"]["blocked"][0]["key"], key);
+    let args = [
+        "apply",
+        guarded,
+        "--expect-plan",
+        preview["plan_digest"].as_str().context("missing digest")?,
+    ];
+    let blocked = repo.run(&args, 3)?;
+    assert_eq!(blocked["items"][0]["key"], key);
+    assert_eq!(blocked["items"][0]["code"], "E_CONFLICT");
+    assert_eq!(fs::read(&path)?, bytes);
+    fs::write(&manifest, original)?;
+    repo.run(&args, 0)?;
+    let restored: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(restored["value"]["value"], "blue");
+    Ok(())
+}
+
+#[test]
 fn sensitive_stores_omit_public_key_labels() -> anyhow::Result<()> {
     let repo = Repo::new(
         "[[stores]]\nname='prefs'\nstore='macos-defaults'\nsensitive=true\ndirection='two_way'\nparams={domain='test.situ'}\nvalues={theme='blue'}",

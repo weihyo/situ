@@ -2,6 +2,7 @@ use super::{
     BTreeMap, Claim, Deserialize, Difference, Env, Host, Job, Ledger, Path, R, Serialize, Task,
     Value, compare, err, hash, json, next_id, removal,
 };
+use situ_core::data::ForwardPolicy;
 use situ_core::store::{Outcome, Recovery, recover};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,7 +162,7 @@ pub(super) fn read(job: &Job, h: &Host<'_>, s: &State) -> R<Read> {
         outcome,
     })
 }
-fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Value) {
+fn decide(j: &Job, s: &State, r: &Read, policy: ForwardPolicy) -> (&'static str, Value) {
     let (_, desired) = payload(j);
     let goal = hash(desired);
     let evidence = json!({"base":s.base,"local":r.hash,"desired":goal,"op_id":s.intent.as_ref().map(|i|&i.op_id),"intent_digest":s.intent_digest(),"pending_activation":r.pending});
@@ -189,16 +190,14 @@ fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Val
         }
     } else {
         match compare(&goal, s.base.as_ref(), r.hash.as_ref()) {
+            change if policy.resolves(&change, false) => "apply",
             Difference::Create | Difference::RepoUpdate => "apply",
-            Difference::Equal { repair_base: true } => "record",
-            Difference::Equal { repair_base: false } if s.pending_activation != r.pending => {
-                "record"
-            }
-            Difference::Equal { repair_base: false } => "ok",
-            Difference::LocalDrift | Difference::Conflict | Difference::Unbaselined
-                if prefer_repo && !r.pending =>
-            {
-                "apply"
+            Difference::Equal { repair_base } => {
+                if repair_base || s.pending_activation != r.pending {
+                    "record"
+                } else {
+                    "ok"
+                }
             }
             Difference::LocalDrift => "E_LOCAL_DRIFT",
             Difference::Conflict => "E_CONFLICT",
@@ -282,7 +281,7 @@ pub(super) fn inspect_with_read(
             }
         })?,
     };
-    (job.decision, job.evidence) = decide(job, &s, &r, h.e.prefer_repo);
+    (job.decision, job.evidence) = decide(job, &s, &r, h.e.forward);
     Ok(())
 }
 pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec<R<()>>> {
@@ -295,7 +294,7 @@ pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec
         let r = reads
             .get(&j.id)
             .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
-        let (decision, evidence) = decide(j, &s, r, h.e.prefer_repo);
+        let (decision, evidence) = decide(j, &s, r, h.e.forward);
         if decision != j.decision || evidence != j.evidence {
             return Err(err("E_PLAN_CHANGED", &j.dir));
         }
@@ -372,7 +371,7 @@ pub(super) fn commit(job: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
             e
         }
     })?;
-    let (decision, evidence) = decide(job, &s, &r, h.e.prefer_repo);
+    let (decision, evidence) = decide(job, &s, &r, h.e.forward);
     if decision != job.decision || evidence != job.evidence {
         return Err(err("E_PLAN_CHANGED", &job.dir));
     }

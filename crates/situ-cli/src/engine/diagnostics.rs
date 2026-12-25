@@ -498,13 +498,12 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
             }
         }
         "E_PLAN_CHANGED" => match &cli.command {
-            Command::Apply { .. } => {
-                let mut tail = Vec::new();
-                if cli.prefer_repo {
-                    tail.push("--prefer-repo");
-                }
-                add("refresh-plan", cli.only.as_deref(), "plan", &tail);
-            }
+            Command::Apply { .. } => add(
+                "refresh-plan",
+                cli.only.as_deref(),
+                "plan",
+                cli.forward_flag().as_slice(),
+            ),
             Command::Pull { only_drift, .. } => {
                 let mut tail = Vec::new();
                 if *only_drift {
@@ -591,9 +590,7 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
         _ => return None,
     };
     let mut tail = Vec::new();
-    if cli.prefer_repo {
-        tail.push("--prefer-repo");
-    }
+    tail.extend(cli.forward_flag());
     if cli.prefer_local {
         tail.push("--prefer-local");
     }

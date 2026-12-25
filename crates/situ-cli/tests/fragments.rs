@@ -131,6 +131,56 @@ fn pull_and_prune_only_owned_array_members() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
+fn block_approval_binds_file_presence_but_not_unmanaged_lines() -> anyhow::Result<()> {
+    let s = Site::new()?;
+    let block =
+        "[[resources]]\ntype='block'\ntarget='~/settings'\nmarker='app'\ncontent='load app'\n";
+    s.unit(block)?;
+    s.run(&["apply"], 0)?;
+    let original = s.text()?;
+    fs::remove_file(s.doc())?;
+    s.run(&["status"], 3)?;
+    let forced = s.run(&["plan", "--prefer-repo"], 0)?;
+    let digest = forced["plan_digest"].as_str().context("missing digest")?;
+    fs::write(s.doc(), "personal\n")?;
+    let stale = s.run(&["apply", "--prefer-repo", "--expect-plan", digest], 3)?;
+    assert_eq!(stale["code"], "E_PLAN_CHANGED");
+    assert_eq!(s.text()?, "personal\n");
+
+    s.run(&["apply", "--restore-missing"], 3)?;
+    assert_eq!(s.text()?, "personal\n");
+    let plan = s.run(&["plan", "--prefer-repo-if-no-conflict"], 0)?;
+    fs::write(s.doc(), "edited\n")?;
+    s.run(
+        &[
+            "apply",
+            "--prefer-repo-if-no-conflict",
+            "--expect-plan",
+            plan["plan_digest"].as_str().context("missing digest")?,
+        ],
+        0,
+    )?;
+    assert_eq!(s.text()?, format!("edited\n{original}"));
+
+    fs::remove_file(s.doc())?;
+    s.run(&["status", "--restore-missing"], 2)?;
+    let plan = s.run(&["plan", "--restore-missing"], 0)?;
+    let args = [
+        "apply",
+        "--restore-missing",
+        "--expect-plan",
+        plan["plan_digest"].as_str().context("missing digest")?,
+    ];
+    s.unit(&block.replace("load app", "new content"))?;
+    s.run(&args, 3)?;
+    assert!(!s.doc().exists());
+    s.unit(block)?;
+    s.run(&args, 0)?;
+    assert_eq!(s.text()?, original);
+    Ok(())
+}
+
+#[test]
 fn duplicate_match_key_and_both_sides_changed_block_without_replacing() -> anyhow::Result<()> {
     let s = Site::new()?;
     let list = "[[resources.lists]]\npath=['items']\nmode='merge_by'\nmatch_key='key'\nvalues=[{key='one', x=1}]\n";
@@ -146,6 +196,7 @@ fn duplicate_match_key_and_both_sides_changed_block_without_replacing() -> anyho
     fs::write(s.doc(), before)?;
     s.patch("jsonc", &list.replace("x=1", "x=3"))?;
     s.run(&["apply"], 3)?;
+    s.run(&["apply", "--prefer-repo-if-no-conflict"], 3)?;
     s.run(&["pull", "u"], 3)?;
     assert_eq!(s.text()?, before);
     s.run(&["pull", "u", "--only-drift", "--prefer-local"], 3)?;

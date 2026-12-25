@@ -258,6 +258,61 @@ fn approved_side_choice_changes_only_one_atom_and_expires_if_that_atom_changes()
 }
 
 #[test]
+fn guarded_approval_and_refresh_never_force_a_conflict() -> anyhow::Result<()> {
+    let f = Fixture::new(
+        "[unit]\nname='u'\n[[resources]]\ntype='file'\nsource='src'\ntarget='~/out'\n",
+    )?;
+    let source = f.repo.join("u/src");
+    let target = f.home.join("out");
+    fs::write(&source, "repo")?;
+    fs::write(&target, "unmanaged")?;
+    let flag = "--prefer-repo-if-no-conflict";
+    let plan = doc(&f.run(&["plan", flag], 0)?)?;
+    let approval = &plan["resolutions"][0];
+    let digest = plan["plan_digest"].as_str().context("missing digest")?;
+    let wrong_policy = doc(&f.run(&["apply", "--prefer-repo", "--expect-plan", digest], 3)?)?;
+    assert_eq!(wrong_policy["code"], "E_PLAN_CHANGED");
+    fs::write(&target, "changed")?;
+    let stale = follow(approval, 3)?;
+    assert_eq!(stale["code"], "E_PLAN_CHANGED");
+    assert_eq!(fs::read_to_string(&target)?, "changed");
+    let refreshed = follow(&stale["resolutions"][0], 0)?;
+    follow(&refreshed["resolutions"][0], 0)?;
+    assert_eq!(fs::read_to_string(&target)?, "repo");
+
+    fs::write(&target, "local")?;
+    let plan = doc(&f.run(&[flag, "plan"], 0)?)?;
+    fs::write(&source, "upstream")?;
+    let conflict = follow(&plan["resolutions"][0], 3)?;
+    assert_eq!(conflict["items"][0]["code"], "E_CONFLICT");
+    assert_eq!(fs::read_to_string(&target)?, "local");
+    f.run(&["apply", "--prefer-repo"], 0)?;
+    assert_eq!(fs::read_to_string(&target)?, "upstream");
+    fs::remove_file(&target)?;
+    f.run(&["apply", "--restore-missing"], 3)?;
+    assert!(!target.exists(), "whole files are not links or blocks");
+    Ok(())
+}
+
+#[test]
+fn forward_policies_are_explicit_and_mutually_exclusive() -> anyhow::Result<()> {
+    let f = Fixture::new("[unit]\nname='u'\n")?;
+    let guarded = "--prefer-repo-if-no-conflict";
+    for args in [
+        &["apply", guarded, "--prefer-repo"][..],
+        &["--restore-missing", "apply", guarded],
+        &["plan", "--restore-missing", "--prefer-local"],
+        &["sync", "--plan", guarded],
+        &["pull", "--restore-missing"],
+        &["validate", guarded],
+    ] {
+        f.run(args, 1)?;
+    }
+    assert!(!f.state.exists());
+    Ok(())
+}
+
+#[test]
 fn shared_resolution_from_reverse_preview_never_scopes_by_selector_alone() -> anyhow::Result<()> {
     let body = |name: &str| {
         format!(
