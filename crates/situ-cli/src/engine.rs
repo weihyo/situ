@@ -9,7 +9,7 @@ use super::{Cli, Command, Diagnostic, ManifestKind, manifest};
 use features::Features;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use situ_core::data::{Difference, compare};
+use situ_core::data::{Difference, ForwardPolicy, compare};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
@@ -266,10 +266,6 @@ struct Ledger {
     #[serde(default)]
     shared: BTreeMap<PathBuf, shared::Claims>,
 }
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Isolation, temporary feature selection and conflict preferences are separate inputs"
-)]
 struct Env {
     isolated: bool,
     repo: PathBuf,
@@ -278,7 +274,7 @@ struct Env {
     temporary: bool,
     active_features: BTreeSet<String>,
     vars: BTreeMap<String, String>,
-    prefer_repo: bool,
+    forward: ForwardPolicy,
     prefer_local: bool,
     only: Option<String>,
 }
@@ -335,7 +331,7 @@ impl Env {
                 || !cli.features.disable.is_empty(),
             active_features: BTreeSet::new(),
             vars: BTreeMap::new(),
-            prefer_repo: cli.prefer_repo,
+            forward: cli.forward_policy(),
             prefer_local: cli.prefer_local,
             only: cli.only.clone(),
         })
@@ -713,7 +709,14 @@ fn compile_files(
                         let base = ledger.files.get(&p).and_then(|a| a.base.clone());
                         let mode = control::requested_mode(&r, &p)?;
                         let prior_mode = control::local_mode(&p, mode)?;
+                        let missing_link = r.kind == Kind::Link && local.is_none();
                         let action = match compare(&desired, base.as_ref(), local.as_ref()) {
+                            change
+                                if (r.kind != Kind::Link || base.is_some())
+                                    && env.forward.resolves(&change, missing_link) =>
+                            {
+                                "publish"
+                            }
                             Difference::Equal { repair_base: false }
                                 if ledger
                                     .files
@@ -733,14 +736,6 @@ fn compile_files(
                             return Err(err("E_LOCAL_DRIFT", &p));
                         }
                         let action = if materialize.is_some() {
-                            "publish"
-                        } else {
-                            action
-                        };
-                        let action = if env.prefer_repo
-                            && matches!(action, "E_CONFLICT" | "E_UNBASELINED" | "E_LOCAL_DRIFT")
-                            && (r.kind != Kind::Link || base.is_some())
-                        {
                             "publish"
                         } else {
                             action
@@ -1319,15 +1314,19 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             }
         }
     }
-    let key = json!([
-        &root.repo_id,
-        &env.repo,
-        &env.state,
-        selection,
-        &rows,
-        &groups,
-        &live
-    ]);
+    let approval_key = |rows: &[Row], groups: &shared::Groups| {
+        json!([
+            &root.repo_id,
+            &env.repo,
+            &env.state,
+            selection,
+            cli.forward_flag(),
+            rows,
+            groups,
+            &live
+        ])
+    };
+    let key = approval_key(&rows, &groups);
     if let Command::Sync {
         plan,
         diff,
@@ -1463,16 +1462,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     // managed projections again before reserving claims or dispatching any file.
     if groups.changed() {
         let (fresh_rows, fresh_groups) = preflight(&env, &root, &ledger, &others, selection)?;
-        if json!([
-            &root.repo_id,
-            &env.repo,
-            &env.state,
-            selection,
-            &fresh_rows,
-            &fresh_groups,
-            &live
-        ]) != key
-        {
+        if approval_key(&fresh_rows, &fresh_groups) != key {
             return Err(err("E_PLAN_CHANGED", &env.repo));
         }
     }

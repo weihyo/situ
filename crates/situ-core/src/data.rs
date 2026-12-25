@@ -35,6 +35,40 @@ pub fn compare<T: Eq>(repo: &T, base: Option<&T>, local: Option<&T>) -> Differen
     }
 }
 
+/// Which divergences an explicit forward operation may resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardPolicy {
+    /// Require the ordinary three-way comparison to succeed.
+    Strict,
+    /// Recreate a baselined link or block document that disappeared.
+    RestoreMissing,
+    /// Accept local drift and unbaselined values, but not divergent edits.
+    PreferRepoIfNoConflict,
+    /// Prefer the declaration even when both sides changed.
+    PreferRepo,
+}
+
+impl ForwardPolicy {
+    /// Whether to publish instead of blocking on this difference. Callers must
+    /// still check ownership, target type and any pending activation or intent.
+    #[must_use]
+    pub const fn resolves(self, change: &Difference, missing_link_or_block_file: bool) -> bool {
+        match self {
+            Self::Strict => false,
+            Self::RestoreMissing => {
+                missing_link_or_block_file && matches!(change, Difference::LocalDrift)
+            }
+            Self::PreferRepoIfNoConflict => {
+                matches!(change, Difference::LocalDrift | Difference::Unbaselined)
+            }
+            Self::PreferRepo => matches!(
+                change,
+                Difference::LocalDrift | Difference::Unbaselined | Difference::Conflict
+            ),
+        }
+    }
+}
+
 /// Action for an atom removed from its declaration.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removal {

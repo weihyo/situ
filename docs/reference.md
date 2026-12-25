@@ -130,7 +130,7 @@ If a unit's condition is false, situ skips the entire unit and retains its manag
 | `situ init` | Create a starter `situ.toml` and example unit in an empty directory. |
 | `situ validate` | Statically validate manifests, `when` conditions, sources, and schemas without executing plugins or creating state. |
 | `situ plan [--diff]` | Preview pending changes and print `plan_digest`. `--diff` includes unified text diffs and structured store diffs (redacting `sensitive` and `private` targets). |
-| `situ apply [--expect-plan <digest>]` | Apply changes atomically; refuses to overwrite local drift unless explicitly resolved with `--prefer-repo`. |
+| `situ apply [--expect-plan <digest>]` | Apply the plan. By default, local drift and unresolved conflicts block writes. |
 | `situ pull-diff --only-drift [--diff]` | Preview bidirectional local edits before pulling them back into the repository. |
 | `situ pull --only-drift [--expect-plan <digest>]` | Pull previewed local changes into repository sources or `unit.toml`. |
 | `situ sync --plan [--diff]` | Preview a two-way reconciliation (pull then apply) and print its combined `plan_digest`. |
@@ -142,7 +142,25 @@ If a unit's condition is false, situ skips the entire unit and retains its manag
 | `situ confirm <id> --outcome <settled\|not_committed> --expect-intent <digest>` | Resolve an interrupted runtime dispatch or cleanup intent after manually verifying host state. |
 | `situ plugin clean [--prune-missing]` | Remove unused cached plugin packages (`--prune-missing` drops ledger registrations for deleted repositories). |
 
-Exit codes:
+### Forward policies
+
+Use at most one of these flags. Pass the same flag to `plan` and `apply`: the plan digest binds the policy. None of these flags pulls local changes into the repository.
+
+| Flag | What it permits |
+| --- | --- |
+| `--restore-missing` | Recreate a previously managed link or a missing file containing managed blocks if the declaration still matches the baseline. Also available with `status`. A block removed from an existing file remains a local edit. |
+| `--prefer-repo-if-no-conflict` | Overwrite local-only edits and differing values without a baseline. If both sides changed differently, `E_CONFLICT` blocks the entire plan before any writes. |
+| `--prefer-repo` | Prefer the repository even when both sides changed differently. |
+
+These flags do not bypass ownership or target-type checks. In particular, they cannot replace a link that points elsewhere and has no baseline. A block plan records whether the file exists, not the contents of unrelated lines. If the file appears or disappears before approval, preview again.
+
+```sh
+situ plan --restore-missing --json
+# Review the plan before applying it.
+situ apply --restore-missing --expect-plan 'PASTE_THE_PLAN_DIGEST_HERE'
+```
+
+### Exit codes
 
 - `0`: Success (or `status` converged).
 - `1`: Runtime or I/O error (partial changes may have occurred during `apply`; inspect state before retrying).

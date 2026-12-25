@@ -95,6 +95,36 @@ fn apply_binds_plan_and_does_not_rewrite_converged_files() -> anyhow::Result<()>
     Ok(())
 }
 #[test]
+fn restore_missing_only_recreates_the_baselined_link() -> anyhow::Result<()> {
+    let s = Site::new()?;
+    s.resources("link", "~/config")?;
+    let p = s.home.join("config");
+    symlink("unknown", &p)?;
+    for option in [
+        "--prefer-repo-if-no-conflict",
+        "--restore-missing",
+        "--prefer-repo",
+    ] {
+        s.run(&s.repo, &["apply", option], 3)?;
+        assert_eq!(fs::read_link(&p)?, Path::new("unknown"));
+    }
+    fs::remove_file(&p)?;
+    s.run(&s.repo, &["apply"], 0)?;
+    fs::remove_file(&p)?;
+    s.run(&s.repo, &["plan"], 3)?;
+    let plan = s.run(&s.repo, &["plan", "--restore-missing"], 0)?;
+    let digest = plan["plan_digest"].as_str().context("missing digest")?;
+    symlink("foreign", &p)?;
+    let args = ["apply", "--restore-missing", "--expect-plan", digest];
+    s.run(&s.repo, &args, 3)?;
+    assert_eq!(fs::read_link(&p)?, Path::new("foreign"));
+    fs::remove_file(&p)?;
+    s.run(&s.repo, &args, 0)?;
+    assert_eq!(fs::read_link(p)?, s.repo.join("u/src"));
+    Ok(())
+}
+
+#[test]
 fn another_writer_cannot_take_existing_claim() -> anyhow::Result<()> {
     let s = Site::new()?;
     s.run(&s.repo, &["apply"], 0)?;

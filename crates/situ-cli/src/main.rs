@@ -7,6 +7,7 @@ mod watch;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use situ_core::data::ForwardPolicy;
 use std::fmt::Write as _;
 use std::{
     collections::BTreeMap,
@@ -56,8 +57,14 @@ struct Cli {
     #[arg(long, global = true)]
     human: bool,
     /// Resolve drift/conflicts in favor of repository declarations during plan/apply
-    #[arg(long, global = true, conflicts_with = "prefer_local")]
+    #[arg(long, global = true)]
     prefer_repo: bool,
+    /// Overwrite local drift and unbaselined values, but block two-sided conflicts (plan/apply)
+    #[arg(long, global = true)]
+    prefer_repo_if_no_conflict: bool,
+    /// Restore missing baselined links and block files, not deleted blocks in existing files (status/plan/apply)
+    #[arg(long, global = true)]
+    restore_missing: bool,
     /// Resolve drift/conflicts in favor of live local state during pull/pull-diff/watch
     #[arg(long, global = true)]
     prefer_local: bool,
@@ -117,6 +124,56 @@ impl Cli {
             scope = sub;
         }
         Ok(cli)
+    }
+
+    fn check_preferences(&self) -> Result<(), &'static str> {
+        // Global flags can appear on opposite sides of the subcommand. Clap
+        // checks conflicts within each argument list before propagating them.
+        let flags = [
+            self.prefer_repo,
+            self.prefer_repo_if_no_conflict,
+            self.restore_missing,
+            self.prefer_local,
+        ];
+        if flags.into_iter().filter(|&set| set).count() > 1 {
+            return Err("choose only one conflict resolution or restoration policy");
+        }
+        let valid = match self.command {
+            Command::Plan { .. } | Command::Apply { .. } => !self.prefer_local,
+            Command::Status { .. } if self.restore_missing => true,
+            Command::Pull { .. }
+            | Command::PullDiff { .. }
+            | Command::Watch {
+                pull_drift: false, ..
+            } => self.forward_policy() == ForwardPolicy::Strict,
+            _ => !self.prefer_local && self.forward_policy() == ForwardPolicy::Strict,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("preference applies only to the corresponding plan/write commands")
+        }
+    }
+
+    const fn forward_policy(&self) -> ForwardPolicy {
+        if self.prefer_repo {
+            ForwardPolicy::PreferRepo
+        } else if self.prefer_repo_if_no_conflict {
+            ForwardPolicy::PreferRepoIfNoConflict
+        } else if self.restore_missing {
+            ForwardPolicy::RestoreMissing
+        } else {
+            ForwardPolicy::Strict
+        }
+    }
+
+    const fn forward_flag(&self) -> Option<&'static str> {
+        match self.forward_policy() {
+            ForwardPolicy::Strict => None,
+            ForwardPolicy::RestoreMissing => Some("--restore-missing"),
+            ForwardPolicy::PreferRepoIfNoConflict => Some("--prefer-repo-if-no-conflict"),
+            ForwardPolicy::PreferRepo => Some("--prefer-repo"),
+        }
     }
 }
 
@@ -610,22 +667,8 @@ fn write_guide(cli: &Cli) -> io::Result<()> {
 }
 
 fn execute(cli: &Cli) -> io::Result<ExitCode> {
-    if (cli.prefer_repo && !matches!(cli.command, Command::Apply { .. } | Command::Plan { .. }))
-        || (cli.prefer_local
-            && !matches!(
-                cli.command,
-                Command::Pull { .. }
-                    | Command::PullDiff { .. }
-                    | Command::Watch {
-                        pull_drift: false,
-                        ..
-                    }
-            ))
-    {
-        writeln!(
-            io::stderr(),
-            "preference applies only to the corresponding plan/write commands"
-        )?;
+    if let Err(message) = cli.check_preferences() {
+        writeln!(io::stderr(), "{message}")?;
         return Ok(ExitCode::from(1));
     }
     if let Command::Completions { shell } = cli.command {
