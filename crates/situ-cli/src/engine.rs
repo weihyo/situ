@@ -1,10 +1,12 @@
 mod control;
 mod diagnostics;
+mod features;
 mod live;
 mod paths;
 mod reverse;
 mod shared;
 use super::{Cli, Command, Diagnostic, ManifestKind, manifest};
+use features::Features;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use situ_core::data::{Difference, compare};
@@ -79,8 +81,6 @@ fn valid_id(id: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct Root {
     repo_id: String,
-    #[serde(skip)]
-    transient_features: BTreeSet<String>,
     #[serde(default)]
     features: Features,
     #[serde(default)]
@@ -155,13 +155,13 @@ impl Condition {
             .chain(&self.features)
             .chain(&self.not_feature)
         {
-            if !root.features.optional.contains(f) && !root.features.required.contains(f) {
+            if !root.features.contains(f) {
                 return Err(err("E_FEATURE_UNKNOWN", p));
             }
         }
         Ok(())
     }
-    fn enabled(&self, root: &Root, ledger: &Ledger, p: &Path) -> R<bool> {
+    fn enabled(&self, root: &Root, env: &Env, p: &Path) -> R<bool> {
         self.validate_static(root, p)?;
         let platform = self.os.is_empty()
             || self
@@ -169,23 +169,11 @@ impl Condition {
                 .iter()
                 .any(|o| o == std::env::consts::OS || (o == "unix" && cfg!(unix)));
         let arch_ok = self.arch.is_empty() || self.arch.iter().any(|a| a == std::env::consts::ARCH);
-        let is_on = |f: &String| {
-            root.features.required.contains(f)
-                || ledger.enabled_features.contains(f)
-                || root.transient_features.contains(f)
-        };
+        let is_on = |f: &String| env.active_features.contains(f);
         let required_ok = self.feature.iter().chain(&self.features).all(is_on);
         let negated_ok = self.not_feature.as_ref().is_none_or(|f| !is_on(f));
         Ok(platform && arch_ok && required_ok && negated_ok)
     }
-}
-#[derive(Default, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Features {
-    #[serde(default)]
-    required: BTreeSet<String>,
-    #[serde(default)]
-    optional: BTreeSet<String>,
 }
 #[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +257,8 @@ struct Ledger {
     live: live::LedgerState,
     #[serde(default)]
     enabled_features: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    disabled_features: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_profile: Option<String>,
     writer_worktree: PathBuf,
@@ -340,8 +330,10 @@ impl Env {
             home,
             state,
             isolated: cli.home.is_some(),
-            temporary: cli.profile.is_some() || !cli.feature.is_empty(),
-            active_features: cli.feature.iter().cloned().collect(),
+            temporary: cli.profile.is_some()
+                || !cli.features.enable.is_empty()
+                || !cli.features.disable.is_empty(),
+            active_features: BTreeSet::new(),
             vars: BTreeMap::new(),
             prefer_repo: cli.prefer_repo,
             prefer_local: cli.prefer_local,
@@ -584,11 +576,6 @@ fn compile_files(
     selection: &[String],
 ) -> R<(Vec<Row>, shared::Groups, Vec<CompileIssue>)> {
     use rayon::prelude::*;
-    let mut evaluated = ledger.clone();
-    evaluated
-        .enabled_features
-        .extend(env.active_features.iter().cloned());
-    let ledger = &evaluated;
     let mut groups = shared::Groups::default();
     let mut frozen = BTreeSet::new();
     if selection.iter().any(|n| !root.units.contains_key(n)) {
@@ -612,7 +599,7 @@ fn compile_files(
                 if &unit.identity.name != name {
                     return Err(err("E_UNIT_NAME", &manifest_path));
                 }
-                if !unit.identity.when.enabled(root, ledger, &manifest_path)? {
+                if !unit.identity.when.enabled(root, env, &manifest_path)? {
                     return Ok((rows, groups, Some(name.clone())));
                 }
                 for (index, declaration) in unit.resources.into_iter().enumerate() {
@@ -624,7 +611,7 @@ fn compile_files(
                             continue;
                         }
                     };
-                    if !r.when.enabled(root, ledger, &manifest_path)? {
+                    if !r.when.enabled(root, env, &manifest_path)? {
                         continue;
                     }
                     let direction = match r.direction.as_deref() {
@@ -959,12 +946,12 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
     {
         issues.push(json!({"code":"E_DIRECTION_UNSUPPORTED","file":path}));
     }
-    if !root.features.required.is_disjoint(&root.features.optional) {
+    if root.features.overlaps() {
         issues.push(json!({"code":"E_FEATURE_DUPLICATE","file":path}));
     }
     for profile in root.profiles.values() {
         for f in &profile.features {
-            if !root.features.optional.contains(f) && !root.features.required.contains(f) {
+            if !root.features.contains(f) {
                 issues.push(json!({"code":"E_FEATURE_UNKNOWN","file":path}));
             }
         }
@@ -1076,7 +1063,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         None
     };
     let path = env.repo.join("situ.toml");
-    let mut root: Root = manifest(&env.repo, &path)?;
+    let root: Root = manifest(&env.repo, &path)?;
     if root
         .defaults
         .direction
@@ -1085,7 +1072,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     {
         return Err(err("E_DIRECTION_UNSUPPORTED", &path));
     }
-    if !root.features.required.is_disjoint(&root.features.optional) {
+    if root.features.overlaps() {
         return Err(err("E_FEATURE_DUPLICATE", &path));
     }
     if !valid_id(&root.repo_id) {
@@ -1096,6 +1083,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         schema_version: 1,
         live: live::LedgerState::default(),
         enabled_features: BTreeSet::new(),
+        disabled_features: BTreeSet::new(),
         active_profile: None,
         writer_worktree: env.repo.clone(),
         files: BTreeMap::new(),
@@ -1106,7 +1094,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         if !mismatch || disk(from.canonicalize(), from)? != ledger.writer_worktree {
             return Err(err("E_WORKTREE_MISMATCH", &env.repo));
         }
-        ledger.writer_worktree = env.repo.clone();
+        ledger.writer_worktree.clone_from(&env.repo);
         save(&env, &root.repo_id, &ledger)?;
         return Ok((json!({"writer_worktree":env.repo}), 0));
     }
@@ -1138,23 +1126,25 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         ));
     }
     env.vars = root.vars.clone();
-    let effective_profile = cli.profile.as_deref().or(ledger.active_profile.as_deref());
-    if let Some(p) = effective_profile {
-        let profile = root
-            .profiles
-            .get(p)
-            .ok_or_else(|| err("E_PROFILE_UNKNOWN", &path))?;
-        env.active_features.extend(profile.features.iter().cloned());
+    let profile = cli
+        .profile
+        .as_ref()
+        .or(ledger.active_profile.as_ref())
+        .map(|name| {
+            root.profiles
+                .get(name)
+                .ok_or_else(|| err("E_PROFILE_UNKNOWN", &path))
+        })
+        .transpose()?;
+    if let Some(profile) = profile {
         env.vars.extend(profile.vars.clone());
     }
-    if env
-        .active_features
-        .iter()
-        .any(|f| !root.features.optional.contains(f) && !root.features.required.contains(f))
-    {
-        return Err(err("E_FEATURE_UNKNOWN", &path));
+    if let Command::Feature { operation } = cmd {
+        root.features.update(&mut ledger, operation, &path)?;
     }
-    root.transient_features = env.active_features.clone();
+    env.active_features = root
+        .features
+        .resolve(&ledger, profile, &cli.features, &path)?;
     let selection: &[String] = match cmd {
         Command::Trust { repo_path } => {
             live::trust(&env, &root, *repo_path)?;
@@ -1191,7 +1181,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             return Ok((v, 0));
         }
         Command::Health { units } => {
-            let report = live::health(&env, &root, &ledger, units)?;
+            let report = live::health(&env, &root, units)?;
             let status = if report["checks"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v["status"] == "blocked"))
@@ -1227,32 +1217,10 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         | Command::Pull { units, .. }
         | Command::PullDiff { units, .. } => units,
         Command::Feature { .. } | Command::Describe { features: true, .. } => {
-            if let Command::Feature { operation } = cmd {
-                use super::FeatureOp;
-                let names = match operation {
-                    FeatureOp::Enable { names } | FeatureOp::Disable { names } => names,
-                };
-                for n in names {
-                    if root.features.required.contains(n) {
-                        if matches!(operation, FeatureOp::Disable { .. }) {
-                            return Err(err("E_FEATURE_REQUIRED", &path));
-                        }
-                        continue;
-                    }
-                    if !root.features.optional.contains(n) {
-                        return Err(err("E_FEATURE_UNKNOWN", &path));
-                    }
-                    match operation {
-                        FeatureOp::Enable { .. } => ledger.enabled_features.insert(n.clone()),
-                        FeatureOp::Disable { .. } => ledger.enabled_features.remove(n),
-                    };
-                }
+            if matches!(cmd, Command::Feature { .. }) {
                 save(&env, &root.repo_id, &ledger)?;
             }
-            return Ok((
-                json!({"required":root.features.required,"optional":root.features.optional,"enabled":root.features.required.union(&ledger.enabled_features).collect::<Vec<_>>()}),
-                0,
-            ));
+            return Ok((root.features.report(&ledger, &env.active_features), 0));
         }
         Command::Schema { .. }
         | Command::Skill
@@ -1312,7 +1280,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             include_diffs,
         )?;
         if matches!(cli.command, Command::Watch { .. }) {
-            report["watch_targets"] = json!(live::watch_targets(&env, &root, &ledger, selection)?);
+            report["watch_targets"] = json!(live::watch_targets(&env, &root, selection)?);
         }
         return Ok((report, code));
     }

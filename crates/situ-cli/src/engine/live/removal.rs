@@ -250,7 +250,7 @@ pub(in crate::engine) fn abandon_orphan(
     if e.temporary || !l.live.plugin_claims.contains_key(id) || expected != digest_receipt(id, l) {
         return Err(err("E_INTENT_CHANGED", &e.repo));
     }
-    let (jobs, active) = plan::jobs(e, r, Some(l), &[])?;
+    let (jobs, active) = plan::jobs(e, r, &[])?;
     if jobs.iter().any(|j| j.id == id)
         || id
             .split('/')

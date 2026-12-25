@@ -4,7 +4,7 @@
 mod engine;
 mod human;
 mod watch;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -70,14 +70,54 @@ struct Cli {
     /// Override the ledger and backup state directory
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
-    /// Temporarily enable an optional feature for this invocation (repeatable)
-    #[arg(long, global = true, action = clap::ArgAction::Append)]
-    feature: Vec<String>,
+    #[command(flatten)]
+    features: FeatureFlags,
     /// Temporarily evaluate a named profile for this invocation
     #[arg(long, global = true)]
     profile: Option<String>,
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct FeatureFlags {
+    /// Enable a feature for this invocation only (repeatable)
+    #[arg(long, visible_alias = "feature", value_name = "FEATURE")]
+    enable: Vec<String>,
+    /// Disable a non-required feature for this invocation only (repeatable)
+    #[arg(long, value_name = "FEATURE")]
+    disable: Vec<String>,
+}
+
+impl FeatureFlags {
+    fn args(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        self.enable
+            .iter()
+            .map(|f| ("--enable", f.as_str()))
+            .chain(self.disable.iter().map(|f| ("--disable", f.as_str())))
+    }
+}
+
+impl Cli {
+    fn parse_args() -> Result<Self, clap::Error> {
+        // Clap replaces global values at the deepest subcommand. Collect repeatable
+        // flags at each level so "situ --disable a apply --disable b" keeps both.
+        fn with_flags(cmd: clap::Command) -> clap::Command {
+            FeatureFlags::augment_args(cmd).mut_subcommands(with_flags)
+        }
+        let matches = Self::command()
+            .mut_subcommands(with_flags)
+            .try_get_matches()?;
+        let mut cli = Self::from_arg_matches(&matches)?;
+        let mut scope = &matches;
+        while let Some((_, sub)) = scope.subcommand() {
+            let flags = FeatureFlags::from_arg_matches(sub)?;
+            cli.features.enable.extend(flags.enable);
+            cli.features.disable.extend(flags.disable);
+            scope = sub;
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Subcommand)]
@@ -125,14 +165,14 @@ enum Command {
     },
     /// List declared units, features, or static sandbox paths without live probes
     Describe {
-        /// Show required, optional, and persistently enabled features
+        /// Show feature declarations, saved choices, and effective features
         #[arg(long)]
         features: bool,
         /// List static repository/target paths for sandbox policy generation
         #[arg(long, conflicts_with = "features")]
         sandbox_paths: bool,
     },
-    /// Persistently enable or disable optional features in the ledger
+    /// Persistently enable or disable default and optional features
     Feature {
         #[command(subcommand)]
         operation: FeatureOp,
@@ -280,12 +320,12 @@ enum PluginOp {
 
 #[derive(Subcommand)]
 enum FeatureOp {
-    /// Persistently enable one or more optional features
+    /// Enable one or more features on this machine
     Enable {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Persistently disable one or more optional features
+    /// Disable one or more non-required features on this machine
     Disable {
         #[arg(required = true)]
         names: Vec<String>,
@@ -444,9 +484,18 @@ fn generate_completions(shell: ShellKind) -> String {
         .get_subcommands()
         .map(|s| s.get_name().to_owned())
         .collect();
-    let global_flags: Vec<String> = cmd
+    let options: Vec<_> = cmd
         .get_arguments()
-        .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+        .flat_map(|arg| {
+            arg.get_long_and_visible_aliases()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |name| (name, arg))
+        })
+        .collect();
+    let global_flags: Vec<String> = options
+        .iter()
+        .map(|(name, _)| format!("--{name}"))
         .collect();
     let subs = subcommands.join(" ");
     let flags = global_flags.join(" ");
@@ -465,17 +514,15 @@ fn generate_completions(shell: ShellKind) -> String {
                 let _ = writeln!(lines, "    '{}:{about}'", s.get_name());
             }
             lines.push_str("  )\n  _arguments -C \\\n");
-            for a in cmd.get_arguments() {
-                if let Some(long) = a.get_long() {
-                    let help = a.get_help().map_or_default(|h| {
-                        h.to_string()
-                            .replace('\'', "'\\''")
-                            .replace('[', "\\[")
-                            .replace(']', "\\]")
-                    });
+            for &(long, a) in &options {
+                let help = a.get_help().map_or_default(|h| {
+                    h.to_string()
+                        .replace('\'', "'\\''")
+                        .replace('[', "\\[")
+                        .replace(']', "\\]")
+                });
 
-                    let _ = writeln!(lines, "    '--{long}[{help}]' \\");
-                }
+                let _ = writeln!(lines, "    '--{long}[{help}]' \\");
             }
             lines.push_str("    '1:command:->cmd' \\\n    '*::arg:->args'\n  case $state in\n    cmd) _describe 'command' commands ;;\n  esac\n}\n_situ \"$@\"\n");
             lines
@@ -493,14 +540,12 @@ fn generate_completions(shell: ShellKind) -> String {
                     s.get_name()
                 );
             }
-            for a in cmd.get_arguments() {
-                if let Some(long) = a.get_long() {
-                    let help = a
-                        .get_help()
-                        .map_or_default(|h| h.to_string().replace('\'', "\\'"));
+            for &(long, a) in &options {
+                let help = a
+                    .get_help()
+                    .map_or_default(|h| h.to_string().replace('\'', "\\'"));
 
-                    let _ = writeln!(lines, "complete -c situ -l '{long}' -d '{help}'");
-                }
+                let _ = writeln!(lines, "complete -c situ -l '{long}' -d '{help}'");
             }
             lines
         }
@@ -537,7 +582,7 @@ fn event(name: &str, data: &Value) -> io::Result<()> {
 const SKILL_GUIDE: &str = "situ agent guide\n\nvalidate, describe, schema, and skill are static queries. Authorize live probes and writes separately.\nPreview changes with plan --json, then apply them with apply --expect-plan <digest>. Preview two-way sync with sync --plan --json, then execute with sync --expect-plan <digest>.\nBefore pulling bidirectional fields, run pull-diff --only-drift. Use the same scope and digest for pull. watch is read-only unless --pull-drift is explicitly passed (which pulls baselined local-only drift without resolving conflicts).\nExit code 1 can mean that some changes were applied. Inspect the current state before retrying. Exit code 2 means status found pending work; 3 means preflight blocked the operation. Do not resolve drift, relax isolation, or clear the ledger without authorization.";
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match Cli::parse_args() {
         Ok(v) => v,
         Err(e) => {
             let code = u8::from(e.use_stderr());

@@ -1,8 +1,8 @@
 use super::{
-    BTreeMap, BTreeSet, Claim, Constraint, Diagnostic, Env, Host, Job, Kind, Ledger, Mode, PathBuf,
-    Plan, Policy, PullNewKeys, R, Root, Row, Task, Value, cleanup_intent_digest, digest, disk,
-    dispatch, err, expand, fs, hash, json, metadata, normalize_store_value, plugin_id, removal,
-    runtime, schema, store, units, valid_id,
+    BTreeMap, BTreeSet, Claim, Condition, Constraint, Diagnostic, Env, Host, Job, Kind, Ledger,
+    Mode, Path, PathBuf, Plan, Policy, PullNewKeys, R, Root, Row, Task, Value,
+    cleanup_intent_digest, digest, disk, dispatch, err, expand, fs, hash, json, metadata,
+    normalize_store_value, plugin_id, removal, runtime, schema, store, units, valid_id,
 };
 impl Plan {
     pub(in super::super) const fn changed(&self) -> bool {
@@ -24,7 +24,7 @@ impl JobSpec<'_> {
     fn resolve(
         self,
         e: &Env,
-        dir: &std::path::Path,
+        dir: &Path,
         names: &mut BTreeSet<String>,
         unit_conflicts: &[String],
     ) -> R<Job> {
@@ -70,11 +70,15 @@ impl JobSpec<'_> {
     }
 }
 
-pub(super) fn jobs(
+pub(super) fn jobs(e: &Env, r: &Root, selection: &[String]) -> R<(Vec<Job>, BTreeSet<String>)> {
+    jobs_matching(e, r, selection, |when, dir| when.enabled(r, e, dir))
+}
+
+fn jobs_matching(
     e: &Env,
     r: &Root,
-    l: Option<&Ledger>,
     selection: &[String],
+    enabled: impl Fn(&Condition, &Path) -> R<bool>,
 ) -> R<(Vec<Job>, BTreeSet<String>)> {
     let mut out = vec![];
     let mut active = BTreeSet::new();
@@ -82,9 +86,7 @@ pub(super) fn jobs(
         if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));
         }
-        if let Some(l) = l
-            && !u.identity.when.enabled(r, l, &dir)?
-        {
+        if !enabled(&u.identity.when, &dir)? {
             continue;
         }
         active.insert(unit.clone());
@@ -94,9 +96,7 @@ pub(super) fn jobs(
             Ok(())
         };
         for (index, s) in u.stores.into_iter().enumerate() {
-            if let Some(l) = l
-                && !s.when.enabled(r, l, &dir)?
-            {
+            if !enabled(&s.when, &dir)? {
                 continue;
             }
             if !valid_id(&s.name)
@@ -145,9 +145,7 @@ pub(super) fn jobs(
             }
         }
         for f in u.effects {
-            if let Some(l) = l
-                && !f.when.enabled(r, l, &dir)?
-            {
+            if !enabled(&f.when, &dir)? {
                 continue;
             }
             if !valid_id(&f.name) || matches!(f.mode, Mode::OnInputChange) && f.watch.is_empty() {
@@ -189,22 +187,17 @@ pub(super) struct DiscoverStore {
     pub pull_new_keys: PullNewKeys,
 }
 
-pub(super) fn two_way_stores(
-    e: &Env,
-    r: &Root,
-    l: &Ledger,
-    selection: &[String],
-) -> R<Vec<DiscoverStore>> {
+pub(super) fn two_way_stores(e: &Env, r: &Root, selection: &[String]) -> R<Vec<DiscoverStore>> {
     let mut out = Vec::new();
     for (unit, dir, u) in units(e, r, selection)? {
         if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));
         }
-        if !u.identity.when.enabled(r, l, &dir)? {
+        if !u.identity.when.enabled(r, e, &dir)? {
             continue;
         }
         for (index, s) in u.stores.into_iter().enumerate() {
-            if !s.when.enabled(r, l, &dir)? {
+            if !s.when.enabled(r, e, &dir)? {
                 continue;
             }
             let direction = s
@@ -350,7 +343,7 @@ pub(in super::super) fn preflight(
     projected: &BTreeMap<PathBuf, String>,
 ) -> R<Plan> {
     use rayon::prelude::*;
-    let (jobs, active) = jobs(e, r, Some(ledger), selection)?;
+    let (jobs, active) = jobs(e, r, selection)?;
     let mut p = Plan::default();
     let files = rows
         .iter()
@@ -661,7 +654,8 @@ pub(in super::super) fn preflight(
     Ok(p)
 }
 pub(in super::super) fn trust(e: &Env, r: &Root, path: bool) -> R<()> {
-    let mut all = jobs(e, r, None, &[])?.0;
+    // Trust covers declared actions, even when the current feature selection hides them.
+    let mut all = jobs_matching(e, r, &[], |_, _| Ok(true))?.0;
     for (unit, dir, u) in units(e, r, &[])? {
         if !valid_id(&unit) || u.identity.name != unit {
             return Err(err("E_UNIT_NAME", &dir));

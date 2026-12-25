@@ -353,7 +353,7 @@ impl Sources {
         let mut node = match code {
             Some("E_REPO_ID") => root.get("repo_id"),
             Some("E_UNIT_NAME") => root.get("unit")?.get("name"),
-            Some("E_FEATURE_DUPLICATE") => root.get("features")?.get("optional"),
+            Some("E_FEATURE_DUPLICATE") => root.get("features"),
             _ => None,
         };
         node = resource(root, v, home.as_deref()).or(node);
@@ -418,8 +418,8 @@ fn argv(cli: &Cli, only: Option<&str>, command: &str, tail: &[&str]) -> Vec<Stri
             option(k, &p.display().to_string());
         }
     }
-    for f in &cli.feature {
-        option("--feature", f);
+    for (flag, name) in cli.features.args() {
+        option(flag, name);
     }
     if let Some(p) = &cli.profile {
         option("--profile", p);

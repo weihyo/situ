@@ -144,6 +144,74 @@ fn static_validation_rejects_literal_link_before_source_lookup() -> anyhow::Resu
     Ok(())
 }
 #[test]
+fn only_persistent_disable_prunes_a_default_feature_resource() -> anyhow::Result<()> {
+    let d = Demo::new("when={features=['base','desktop']}\non_remove='prune'")?;
+    fs::write(
+        d.repo.join("situ.toml"),
+        "repo_id='test'\n[features]\nrequired=['base']\ndefault=['desktop']\noptional=['extra']\n[units]\ndemo='demo'\n",
+    )?;
+    d.run(&["validate"], 0)?;
+    let initial = d.run(&["describe", "--features"], 0)?;
+    assert_eq!(initial["default"], json!(["desktop"]));
+    assert_eq!(initial["enabled"], json!(["base", "desktop"]));
+    assert!(!d.state.exists());
+
+    let target = d.home.join("prefs");
+    d.run(&["apply"], 0)?;
+    assert_eq!(fs::read(&target)?, b"repo\n");
+    let skipped = d.run(&["--disable", "desktop", "plan"], 0)?;
+    assert_eq!(skipped["files"], json!([]));
+    d.run(&["--disable", "desktop", "apply"], 0)?;
+    assert_eq!(fs::read(&target)?, b"repo\n");
+    assert_eq!(d.run(&["plan"], 0)?["files"][0]["action"], "ok");
+
+    let off = d.run(&["feature", "disable", "desktop"], 0)?;
+    assert_eq!(off["disabled"], json!(["desktop"]));
+    assert_eq!(off["enabled"], json!(["base"]));
+    let preview = d.run(&["plan", "--enable", "desktop"], 0)?;
+    assert_eq!(preview["files"][0]["action"], "ok");
+    d.run(&["apply"], 0)?;
+    assert!(!target.exists());
+
+    d.run(&["feature", "enable", "desktop", "extra"], 0)?;
+    d.run(&["apply"], 0)?;
+    assert_eq!(fs::read(target)?, b"repo\n");
+    let restored = d.run(&["describe", "--features"], 0)?;
+    assert_eq!(restored["disabled"], json!([]));
+    assert_eq!(restored["enabled"], json!(["base", "desktop", "extra"]));
+    Ok(())
+}
+
+#[test]
+fn temporary_flags_override_profiles_without_changing_saved_choices() -> anyhow::Result<()> {
+    let d = Demo::new("when={feature='extra',not_feature='desktop'}")?;
+    fs::write(
+        d.repo.join("situ.toml"),
+        "repo_id='test'\n[features]\ndefault=['desktop']\noptional=['extra']\n[profiles.work]\nfeatures=['desktop']\n[units]\ndemo='demo'\n",
+    )?;
+    d.run(&["feature", "disable", "desktop"], 0)?;
+    d.run(&["profile", "set", "work"], 0)?;
+    let selected = d.run(
+        &[
+            "describe",
+            "--features",
+            "--feature",
+            "extra",
+            "--disable",
+            "desktop",
+        ],
+        0,
+    )?;
+    assert_eq!(selected["effective"], json!(["extra"]));
+    d.run(&["--feature", "extra", "--disable", "desktop", "apply"], 0)?;
+    assert_eq!(fs::read(d.home.join("prefs"))?, b"repo\n");
+    let next = d.run(&["describe", "--features"], 0)?;
+    assert_eq!(next["enabled"], json!([]));
+    assert_eq!(next["effective"], json!(["desktop"]));
+    Ok(())
+}
+
+#[test]
 fn temp_feature_evaluation_does_not_enable_future_cleanup() -> anyhow::Result<()> {
     let d = Demo::new("when={feature='addon'}\non_remove='prune'")?;
     fs::write(

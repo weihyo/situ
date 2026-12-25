@@ -456,9 +456,9 @@ fn units(e: &Env, root: &Root, sel: &[String]) -> R<Vec<(String, PathBuf, Unit)>
         })
         .collect()
 }
-pub(super) fn health(e: &Env, r: &Root, l: &Ledger, selection: &[String]) -> R<Value> {
+pub(super) fn health(e: &Env, r: &Root, selection: &[String]) -> R<Value> {
     let mut checks = vec![];
-    let (jobs, _) = plan::jobs(e, r, Some(l), selection)?;
+    let (jobs, _) = plan::jobs(e, r, selection)?;
     for mut j in jobs {
         if e.only.as_ref().is_some_and(|id| id != &j.id) {
             continue;

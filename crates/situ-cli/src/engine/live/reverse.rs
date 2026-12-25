@@ -139,15 +139,12 @@ impl Reverse {
         }
     }
 }
-fn stores(e: &Env, r: &Root, l: &Ledger, selection: &[String]) -> R<impl Iterator<Item = Job>> {
-    Ok(plan::jobs(e, r, Some(l), selection)?
-        .0
-        .into_iter()
-        .filter(|j| {
-            matches!(j.task, Task::Store { .. })
-                && j.declaration["direction"] == "two_way"
-                && e.only.as_ref().is_none_or(|id| id == &j.id)
-        }))
+fn stores(e: &Env, r: &Root, selection: &[String]) -> R<impl Iterator<Item = Job>> {
+    Ok(plan::jobs(e, r, selection)?.0.into_iter().filter(|j| {
+        matches!(j.task, Task::Store { .. })
+            && j.declaration["direction"] == "two_way"
+            && e.only.as_ref().is_none_or(|id| id == &j.id)
+    }))
 }
 fn init<'a>(e: &'a Env, r: &'a Root, j: &mut Job) -> R<(Host<'a>, Value)> {
     let h = Host::new(e, r, j)?;
@@ -164,15 +161,10 @@ fn init<'a>(e: &'a Env, r: &'a Root, j: &mut Job) -> R<(Host<'a>, Value)> {
     j.claims = plan::resolve_claims(j, e, &desc)?;
     Ok((h, desc))
 }
-pub(in crate::engine) fn watch_targets(
-    e: &Env,
-    r: &Root,
-    ledger: &Ledger,
-    selection: &[String],
-) -> R<Vec<Value>> {
+pub(in crate::engine) fn watch_targets(e: &Env, r: &Root, selection: &[String]) -> R<Vec<Value>> {
     let mut targets = vec![];
     let mut seen_stores = BTreeSet::new();
-    for mut j in stores(e, r, ledger, selection)? {
+    for mut j in stores(e, r, selection)? {
         if !e.isolated && !seen_stores.insert(plan::owner(&j.id).to_owned()) {
             continue;
         }
@@ -187,7 +179,7 @@ pub(in crate::engine) fn watch_targets(
             }
         }
     }
-    for ds in plan::two_way_stores(e, r, ledger, selection)? {
+    for ds in plan::two_way_stores(e, r, selection)? {
         let store_owner = format!("{}/store/{}", ds.unit, ds.name);
         if !ds.declared_keys.is_empty() || seen_stores.contains(&store_owner) {
             continue;
@@ -255,7 +247,7 @@ pub(in crate::engine) fn reverse(
 ) -> R<Reverse> {
     let mut out = Reverse::default();
     let others = ledgers(e)?;
-    let all_jobs: Vec<Job> = stores(e, r, ledger, selection)?.collect();
+    let all_jobs: Vec<Job> = stores(e, r, selection)?.collect();
     let mut prefetched: BTreeMap<String, store::Read> = BTreeMap::new();
     let mut groups: BTreeMap<(&str, String), Vec<&Job>> = BTreeMap::new();
     for j in &all_jobs {
@@ -362,7 +354,7 @@ pub(in crate::engine) fn reverse(
         }
     }
 
-    for ds in plan::two_way_stores(e, r, ledger, selection)? {
+    for ds in plan::two_way_stores(e, r, selection)? {
         if !matches!(ds.pull_new_keys, PullNewKeys::Discover) {
             continue;
         }
