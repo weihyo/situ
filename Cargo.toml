@@ -5,7 +5,7 @@ resolver = "3"
 [workspace.package]
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 publish = ["crates-io"]
 keywords = ["configuration", "dotfiles", "automation"]
 categories = ["command-line-utilities", "config"]
@@ -86,6 +86,7 @@ multiple_crate_versions = "allow"
 # Restriction lints
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
+deprecated_attributes_without_note = "deny"
 dbg_macro = "deny"
 todo = "deny"
 panic = "deny"
@@ -105,5 +106,6 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.release]
+trim-paths = "object"
 lto = "thin"
 strip = true

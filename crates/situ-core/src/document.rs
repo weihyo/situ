@@ -709,13 +709,16 @@ fn edit_json(
             if let Some(v) = next {
                 a.append(input(v));
             } else {
-                a.elements().remove(index.context("member")?).remove();
+                index
+                    .and_then(|i| a.elements().try_remove(i))
+                    .context("member")?
+                    .remove();
             }
         }
         Selector::Keyed { key: id, field, .. } => {
             let a = obj.array_value_or_create(key).context("array")?;
             let row = if let Some(i) = index {
-                a.elements().remove(i)
+                a.elements().try_remove(i).context("row index")?
             } else {
                 a.append(CstInputValue::Object(vec![(
                     id.clone(),
